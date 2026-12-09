@@ -1,22 +1,28 @@
 {
-  "name": "growup-ai-bot-prototype",
+  "name": "growup-ai-bot",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Local, channel-independent social-commerce bot prototype for GrowUp AI",
+  "description": "GrowUp AI: Bangla/English/Banglish shop chatbot with seller portal",
   "engines": {
-    "node": ">=22.16"
+    "node": ">=22.16 <23"
   },
   "scripts": {
     "setup": "node scripts/setup.mjs",
-    "start": "node --env-file=.env src/server.mjs",
+    "start": "node web/server.mjs",
+    "portal": "node --env-file=.env web/server.mjs",
+    "core": "node --env-file=.env src/server.mjs",
     "chat": "node scripts/chat.mjs",
     "seller": "node scripts/seller.mjs",
-    "test": "node --test test/*.test.mjs",
-    "demo": "node scripts/demo.mjs",
-    "portal": "node --env-file=.env web/server.mjs"
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "demo": "node scripts/demo.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.18.0"
+    "@anthropic-ai/sdk": "^1.18.0",
+    "@electric-sql/pglite": "0.5.17",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite-socket": "0.2.20"
   }
 }

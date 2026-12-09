@@ -3,11 +3,11 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.mjs';
 
-const app = createApp({ dataKey: randomBytes(32).toString('base64'), rateLimit: 500 });
+const app = await createApp({ dataKey: randomBytes(32).toString('base64'), rateLimit: 500 });
 try {
-  const seller = app.store.createTenant({ name: 'GrowUp Demo Clothing', delivery_fee_minor: 6000 });
-  const otherSeller = app.store.createTenant({ name: 'Separate Demo Shop' });
-  app.store.upsertProduct(seller.tenant.id, {
+  const seller = await app.store.createTenant({ name: 'GrowUp Demo Clothing', delivery_fee_minor: 6000 });
+  const otherSeller = await app.store.createTenant({ name: 'Separate Demo Shop' });
+  await app.store.upsertProduct(seller.tenant.id, {
     sku: 'TSHIRT-BLK-M', name: 'Cotton T-shirt', variant: 'Black / M',
     price_minor: 65000, stock: 3,
     keywords: ['tshirt', 't shirt', 'black', 'kalo', 'টি শার্ট', 'কালো'],
@@ -48,7 +48,7 @@ try {
   const approval = await api(`/api/orders/${request.order_id}/confirm`, seller.token, {});
   assert.equal(approval.order.status, 'confirmed');
   await api(`/api/orders/${request.order_id}/confirm`, seller.token, {});
-  assert.equal(app.store.listProducts(seller.tenant.id)[0].stock, 2);
+  assert.equal((await app.store.listProducts(seller.tenant.id))[0].stock, 2);
   console.log('Seller approves. Stock changes from 3 to 2. Repeated approval does not deduct again.\n');
   await say('/orders');
   await api(`/api/orders/${request.order_id}/confirm`, otherSeller.token, {}, 404);

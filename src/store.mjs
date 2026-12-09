@@ -1,110 +1,147 @@
-import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { openDatabase } from './db.mjs';
 import { AppError, createVault, cleanText, hash, newToken, validProduct } from './security.mjs';
 import { DAY_MS, PAID_PLANS, PAYMENT_METHODS, PLAN_DAYS, PLANS, usageMonth } from './plans.mjs';
 
-export function createStore(dbPath, dataKey) {
+const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
+  'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions'];
+
+const SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS tenants (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+    delivery_fee_minor INTEGER NOT NULL CHECK(delivery_fee_minor >= 0)
+  );
+  CREATE TABLE IF NOT EXISTS products (
+    tenant_id TEXT NOT NULL REFERENCES tenants(id), sku TEXT NOT NULL, name TEXT NOT NULL,
+    variant TEXT NOT NULL, price_minor INTEGER NOT NULL CHECK(price_minor > 0),
+    stock INTEGER NOT NULL CHECK(stock >= 0), keywords TEXT NOT NULL,
+    PRIMARY KEY(tenant_id, sku)
+  );
+  CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), token_hash TEXT UNIQUE,
+    expires_at BIGINT NOT NULL, state_enc TEXT NOT NULL, stage TEXT NOT NULL,
+    created_at TEXT NOT NULL, UNIQUE(tenant_id,id)
+  );
+  CREATE TABLE IF NOT EXISTS messages (
+    seq BIGSERIAL PRIMARY KEY, id TEXT NOT NULL UNIQUE, tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL, text_enc TEXT NOT NULL, created_at TEXT NOT NULL,
+    FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id)
+  );
+  CREATE TABLE IF NOT EXISTS events (
+    tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL, event_id TEXT NOT NULL,
+    body_hash TEXT NOT NULL, response_enc TEXT NOT NULL,
+    PRIMARY KEY(tenant_id,conversation_id,event_id),
+    FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id)
+  );
+  CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+    sku TEXT NOT NULL, product_name TEXT NOT NULL, product_variant TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 20),
+    unit_price_minor INTEGER NOT NULL, delivery_fee_minor INTEGER NOT NULL,
+    total_minor BIGINT NOT NULL, customer_enc TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending_seller_confirmation','confirmed','rejected')),
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id),
+    FOREIGN KEY(tenant_id,sku) REFERENCES products(tenant_id,sku)
+  );
+  CREATE TABLE IF NOT EXISTS audit (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+    action TEXT NOT NULL, subject TEXT NOT NULL, created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS messenger_links (
+    tenant_id TEXT NOT NULL, page_id TEXT NOT NULL, sender_hash TEXT NOT NULL,
+    sender_enc TEXT NOT NULL, conversation_id TEXT NOT NULL, last_inbound BIGINT NOT NULL,
+    PRIMARY KEY(tenant_id,page_id,sender_hash),
+    FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id)
+  );
+  CREATE TABLE IF NOT EXISTS inbox (
+    seq BIGSERIAL, id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+    provider_event_id TEXT NOT NULL, event_enc TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
+    UNIQUE(tenant_id,provider_event_id)
+  );
+  CREATE TABLE IF NOT EXISTS outbox (
+    seq BIGSERIAL, id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+    inbox_id TEXT UNIQUE REFERENCES inbox(id), payload_enc TEXT NOT NULL,
+    status TEXT NOT NULL, created_at TEXT NOT NULL,
+    FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id)
+  );
+  CREATE TABLE IF NOT EXISTS subscriptions (
+    tenant_id TEXT PRIMARY KEY REFERENCES tenants(id),
+    plan TEXT NOT NULL CHECK(plan IN ('free','basic','pro')), expires_at BIGINT,
+    status TEXT NOT NULL CHECK(status IN ('active','suspended')), suspended_reason TEXT,
+    ai_month TEXT NOT NULL, ai_used INTEGER NOT NULL CHECK(ai_used >= 0), updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS payments (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+    plan TEXT NOT NULL CHECK(plan IN ('basic','pro')), amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
+    method TEXT NOT NULL CHECK(method IN ('bkash','nagad')), trx_id TEXT NOT NULL, sender_enc TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')), reason TEXT,
+    created_at TEXT NOT NULL, decided_at TEXT, UNIQUE(method,trx_id)
+  );
+  CREATE INDEX IF NOT EXISTS payments_status ON payments(status,created_at);
+  CREATE UNIQUE INDEX IF NOT EXISTS payments_one_pending ON payments(tenant_id) WHERE status='pending';
+  CREATE TABLE IF NOT EXISTS product_images (
+    tenant_id TEXT NOT NULL, sku TEXT NOT NULL, mime TEXT NOT NULL CHECK(mime IN ('image/png','image/jpeg','image/webp')),
+    data BYTEA NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(tenant_id,sku),
+    FOREIGN KEY(tenant_id,sku) REFERENCES products(tenant_id,sku)
+  );
+  CREATE TABLE IF NOT EXISTS portal_accounts (
+    email TEXT PRIMARY KEY, name TEXT NOT NULL, tenant TEXT NOT NULL DEFAULT '', credential TEXT NOT NULL DEFAULT '',
+    salt TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('seller','admin'))
+  );
+  CREATE TABLE IF NOT EXISTS portal_sessions (
+    id TEXT PRIMARY KEY, email TEXT NOT NULL REFERENCES portal_accounts(email) ON DELETE CASCADE, expires BIGINT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
+  CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
+  CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(tenant_id,created_at);
+`;
+
+// Supabase exposes the "public" schema over its REST API. These tables live in a private schema,
+// and row-level security (with no policies) blocks Supabase's anon/authenticated roles as well.
+const LOCKDOWN_SQL = `
+  ${TABLES.map(t => `ALTER TABLE ${t} ENABLE ROW LEVEL SECURITY;`).join('\n  ')}
+  DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='anon') THEN
+      EXECUTE 'REVOKE ALL ON SCHEMA growup FROM anon, authenticated';
+      EXECUTE 'REVOKE ALL ON ALL TABLES IN SCHEMA growup FROM anon, authenticated';
+    END IF;
+  END $$;
+`;
+
+const isUniqueViolation = error => error?.code === '23505';
+
+/**
+ * Opens the database, creates/updates the schema and returns the async data API.
+ * @param {{url?: string, dataDir?: string, caCert?: string}} database
+ */
+export async function createStore(database = {}, dataKey) {
   const vault = createVault(dataKey);
-  if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(dbPath);
-  if (dbPath !== ':memory:') chmodSync(dbPath, 0o600);
-  db.exec(`
-    PRAGMA foreign_keys = ON;
-    PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS tenants (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
-      delivery_fee_minor INTEGER NOT NULL CHECK(delivery_fee_minor >= 0)
-    );
-    CREATE TABLE IF NOT EXISTS products (
-      tenant_id TEXT NOT NULL REFERENCES tenants(id), sku TEXT NOT NULL, name TEXT NOT NULL,
-      variant TEXT NOT NULL, price_minor INTEGER NOT NULL CHECK(price_minor > 0),
-      stock INTEGER NOT NULL CHECK(stock >= 0), keywords TEXT NOT NULL,
-      PRIMARY KEY(tenant_id, sku)
-    );
-    CREATE TABLE IF NOT EXISTS conversations (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), token_hash TEXT UNIQUE,
-      expires_at INTEGER NOT NULL, state_enc TEXT NOT NULL, stage TEXT NOT NULL,
-      created_at TEXT NOT NULL, UNIQUE(tenant_id,id)
-    );
-    CREATE TABLE IF NOT EXISTS messages (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
-      role TEXT NOT NULL, text_enc TEXT NOT NULL, created_at TEXT NOT NULL,
-      FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id)
-    );
-    CREATE TABLE IF NOT EXISTS events (
-      tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL, event_id TEXT NOT NULL,
-      body_hash TEXT NOT NULL, response_enc TEXT NOT NULL,
-      PRIMARY KEY(tenant_id,conversation_id,event_id),
-      FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id)
-    );
-    CREATE TABLE IF NOT EXISTS orders (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
-      sku TEXT NOT NULL, product_name TEXT NOT NULL, product_variant TEXT NOT NULL,
-      quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 20),
-      unit_price_minor INTEGER NOT NULL, delivery_fee_minor INTEGER NOT NULL,
-      total_minor INTEGER NOT NULL, customer_enc TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('pending_seller_confirmation','confirmed','rejected')),
-      created_at TEXT NOT NULL,
-      FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id),
-      FOREIGN KEY(tenant_id,sku) REFERENCES products(tenant_id,sku)
-    );
-    CREATE TABLE IF NOT EXISTS audit (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
-      action TEXT NOT NULL, subject TEXT NOT NULL, created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS messenger_links (
-      tenant_id TEXT NOT NULL, page_id TEXT NOT NULL, sender_hash TEXT NOT NULL,
-      sender_enc TEXT NOT NULL, conversation_id TEXT NOT NULL, last_inbound INTEGER NOT NULL,
-      PRIMARY KEY(tenant_id,page_id,sender_hash),
-      FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id)
-    );
-    CREATE TABLE IF NOT EXISTS inbox (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
-      provider_event_id TEXT NOT NULL, event_enc TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
-      UNIQUE(tenant_id,provider_event_id)
-    );
-    CREATE TABLE IF NOT EXISTS outbox (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
-      inbox_id TEXT UNIQUE REFERENCES inbox(id), payload_enc TEXT NOT NULL,
-      status TEXT NOT NULL, created_at TEXT NOT NULL,
-      FOREIGN KEY(tenant_id,conversation_id) REFERENCES conversations(tenant_id,id)
-    );
-    CREATE TABLE IF NOT EXISTS subscriptions (
-      tenant_id TEXT PRIMARY KEY REFERENCES tenants(id),
-      plan TEXT NOT NULL CHECK(plan IN ('free','basic','pro')), expires_at INTEGER,
-      status TEXT NOT NULL CHECK(status IN ('active','suspended')), suspended_reason TEXT,
-      ai_month TEXT NOT NULL, ai_used INTEGER NOT NULL CHECK(ai_used >= 0), updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS payments (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
-      plan TEXT NOT NULL CHECK(plan IN ('basic','pro')), amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
-      method TEXT NOT NULL CHECK(method IN ('bkash','nagad')), trx_id TEXT NOT NULL, sender_enc TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')), reason TEXT,
-      created_at TEXT NOT NULL, decided_at TEXT, UNIQUE(method,trx_id)
-    );
-    CREATE INDEX IF NOT EXISTS payments_status ON payments(status,created_at);
-    CREATE TABLE IF NOT EXISTS product_images (
-      tenant_id TEXT NOT NULL, sku TEXT NOT NULL, mime TEXT NOT NULL CHECK(mime IN ('image/png','image/jpeg','image/webp')),
-      data BLOB NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(tenant_id,sku),
-      FOREIGN KEY(tenant_id,sku) REFERENCES products(tenant_id,sku)
-    );
-    CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,created_at);
-    CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
-  `);
-  const existingKeyCheck = db.prepare('SELECT value FROM metadata WHERE key=?').get('key_check');
-  if (existingKeyCheck) {
-    try { if (vault.open(existingKeyCheck.value, 'database-key-check') !== 'growup-v1') throw new Error(); }
-    catch { db.close(); throw new Error('DATA_KEY does not match this database. Restore the original key.'); }
-  } else {
-    db.prepare('INSERT INTO metadata(key,value) VALUES(?,?)').run('key_check', vault.seal('growup-v1', 'database-key-check'));
+  const db = await openDatabase(database);
+  try {
+    await db.exec(`CREATE SCHEMA IF NOT EXISTS ${db.schema};`);
+    await db.transaction(async () => {
+      await db.lock('growup-schema');
+      await db.exec(SCHEMA_SQL);
+      await db.exec(LOCKDOWN_SQL);
+    });
+    const existingKeyCheck = await db.one('SELECT value FROM metadata WHERE key=?', ['key_check']);
+    if (existingKeyCheck) {
+      let ok = false;
+      try { ok = vault.open(existingKeyCheck.value, 'database-key-check') === 'growup-v1'; } catch { ok = false; }
+      if (!ok) throw new Error('DATA_KEY does not match this database. Restore the original key.');
+    } else {
+      await db.run('INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT (key) DO NOTHING', ['key_check', vault.seal('growup-v1', 'database-key-check')]);
+    }
+    // An interrupted external send has an uncertain outcome and is never automatically retried.
+    await db.run("UPDATE outbox SET status='needs_review' WHERE status='sending'");
+  } catch (error) {
+    await db.close().catch(() => {});
+    throw error;
   }
-  // An interrupted external send has an uncertain outcome and is never automatically retried.
-  db.exec("UPDATE outbox SET status='needs_review' WHERE status='sending'");
+
   const at = () => new Date().toISOString();
   const product = row => {
     if (!row) return null;
@@ -113,103 +150,113 @@ export function createStore(dbPath, dataKey) {
   };
   const PRODUCT_COLUMNS = `p.sku,p.name,p.variant,p.price_minor,p.stock,p.keywords,
     (SELECT updated_at FROM product_images i WHERE i.tenant_id=p.tenant_id AND i.sku=p.sku) AS image_version`;
-  const order = row => row ? { ...row, customer: vault.open(row.customer_enc, `order:${row.tenant_id}:${row.id}`), customer_enc: undefined } : null;
+  const order = row => {
+    if (!row) return null;
+    const { customer_enc, ...rest } = row;
+    return { ...rest, customer: vault.open(customer_enc, `order:${row.tenant_id}:${row.id}`) };
+  };
+
   const api = {
-    transaction(fn) {
-      db.exec('BEGIN IMMEDIATE');
-      try { const value = fn(); db.exec('COMMIT'); return value; }
-      catch (error) { db.exec('ROLLBACK'); throw error; }
+    /** Low-level query helpers (used by the portal for its accounts and sessions). */
+    db,
+    vault,
+    transaction: fn => db.transaction(fn),
+    async audit(tenantId, action, subject) {
+      await db.run('INSERT INTO audit(id,tenant_id,action,subject,created_at) VALUES(?,?,?,?,?)', [randomUUID(), tenantId, action, subject, at()]);
     },
-    audit(tenantId, action, subject) {
-      db.prepare('INSERT INTO audit VALUES(?,?,?,?,?)').run(randomUUID(), tenantId, action, subject, at());
-    },
-    createTenant({ name, delivery_fee_minor = 6000 }) {
+    async createTenant({ name, delivery_fee_minor = 6000 }) {
       cleanText(name, 'shop name', 1, 100);
       if (!Number.isSafeInteger(delivery_fee_minor) || delivery_fee_minor < 0 || delivery_fee_minor > 1000000) throw new AppError(400, 'Invalid delivery fee');
       const id = randomUUID(), token = newToken('s');
-      db.prepare('INSERT INTO tenants VALUES(?,?,?,?)').run(id, name, hash(token), delivery_fee_minor);
+      await db.run('INSERT INTO tenants(id,name,token_hash,delivery_fee_minor) VALUES(?,?,?,?)', [id, name, hash(token), delivery_fee_minor]);
       return { tenant: { id, name, delivery_fee_minor }, token };
     },
-    tenant(id) { return db.prepare('SELECT id,name,delivery_fee_minor FROM tenants WHERE id=?').get(id) || null; },
-    authenticateSeller(token) {
-      return db.prepare('SELECT id,name,delivery_fee_minor FROM tenants WHERE token_hash=?').get(hash(token)) || null;
-    },
-    rotateSellerToken(tenantId) {
+    tenant: id => db.one('SELECT id,name,delivery_fee_minor FROM tenants WHERE id=?', [id]),
+    authenticateSeller: token => db.one('SELECT id,name,delivery_fee_minor FROM tenants WHERE token_hash=?', [hash(token)]),
+    async rotateSellerToken(tenantId) {
       const token = newToken('s');
-      const changed = db.prepare('UPDATE tenants SET token_hash=? WHERE id=?').run(hash(token), tenantId).changes;
+      const changed = await db.run('UPDATE tenants SET token_hash=? WHERE id=?', [hash(token), tenantId]);
       if (!changed) throw new AppError(404, 'Seller not found');
-      api.audit(tenantId, 'seller_key_rotated', tenantId);
+      await api.audit(tenantId, 'seller_key_rotated', tenantId);
       return token;
     },
-    upsertProduct(tenantId, input) {
+    async upsertProduct(tenantId, input) {
       const p = validProduct(input);
-      db.prepare(`INSERT INTO products VALUES(?,?,?,?,?,?,?) ON CONFLICT(tenant_id,sku) DO UPDATE SET
-        name=excluded.name,variant=excluded.variant,price_minor=excluded.price_minor,stock=excluded.stock,keywords=excluded.keywords`)
-        .run(tenantId, p.sku, p.name, p.variant, p.price_minor, p.stock, JSON.stringify(p.keywords));
-      api.audit(tenantId, 'product_saved', p.sku);
+      await db.run(`INSERT INTO products(tenant_id,sku,name,variant,price_minor,stock,keywords) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(tenant_id,sku) DO UPDATE SET name=excluded.name,variant=excluded.variant,
+        price_minor=excluded.price_minor,stock=excluded.stock,keywords=excluded.keywords`,
+      [tenantId, p.sku, p.name, p.variant, p.price_minor, p.stock, JSON.stringify(p.keywords)]);
+      await api.audit(tenantId, 'product_saved', p.sku);
       return p;
     },
-    listProducts(tenantId) { return db.prepare(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=? ORDER BY p.sku LIMIT 200`).all(tenantId).map(product); },
-    getProduct(tenantId, sku) { return product(db.prepare(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=? AND p.sku=?`).get(tenantId, sku)); },
-    setProductImage(tenantId, sku, mime, bytes) {
-      if (!api.getProduct(tenantId, sku)) throw new AppError(404, 'Product not found');
-      db.prepare(`INSERT INTO product_images VALUES(?,?,?,?,?) ON CONFLICT(tenant_id,sku) DO UPDATE SET
-        mime=excluded.mime, data=excluded.data, updated_at=excluded.updated_at`).run(tenantId, sku, mime, bytes, at());
-      api.audit(tenantId, 'product_image_saved', sku);
+    async listProducts(tenantId) {
+      return (await db.all(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=? ORDER BY p.sku LIMIT 200`, [tenantId])).map(product);
+    },
+    async getProduct(tenantId, sku) {
+      return product(await db.one(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=? AND p.sku=?`, [tenantId, sku]));
+    },
+    async setProductImage(tenantId, sku, mime, bytes) {
+      if (!await api.getProduct(tenantId, sku)) throw new AppError(404, 'Product not found');
+      await db.run(`INSERT INTO product_images(tenant_id,sku,mime,data,updated_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(tenant_id,sku) DO UPDATE SET mime=excluded.mime, data=excluded.data, updated_at=excluded.updated_at`,
+      [tenantId, sku, mime, Buffer.from(bytes), at()]);
+      await api.audit(tenantId, 'product_image_saved', sku);
       return api.getProduct(tenantId, sku);
     },
-    productImage(tenantId, sku) {
-      const row = db.prepare('SELECT mime,data,updated_at FROM product_images WHERE tenant_id=? AND sku=?').get(tenantId, sku);
+    async productImage(tenantId, sku) {
+      const row = await db.one('SELECT mime,data,updated_at FROM product_images WHERE tenant_id=? AND sku=?', [tenantId, sku]);
       return row ? { mime: row.mime, data: Buffer.from(row.data), updated_at: row.updated_at } : null;
     },
-    deleteProductImage(tenantId, sku) {
-      if (!api.getProduct(tenantId, sku)) throw new AppError(404, 'Product not found');
-      db.prepare('DELETE FROM product_images WHERE tenant_id=? AND sku=?').run(tenantId, sku);
-      api.audit(tenantId, 'product_image_removed', sku);
+    async deleteProductImage(tenantId, sku) {
+      if (!await api.getProduct(tenantId, sku)) throw new AppError(404, 'Product not found');
+      await db.run('DELETE FROM product_images WHERE tenant_id=? AND sku=?', [tenantId, sku]);
+      await api.audit(tenantId, 'product_image_removed', sku);
       return api.getProduct(tenantId, sku);
     },
-    createConversation(tenantId, language = 'en') {
+    async createConversation(tenantId, language = 'en') {
       if (!['en', 'bn'].includes(language)) throw new AppError(400, 'Invalid language');
       const id = randomUUID(), token = newToken('c');
       const state = { stage: 'browse', language };
-      db.prepare('INSERT INTO conversations VALUES(?,?,?,?,?,?,?)')
-        .run(id, tenantId, hash(token), Date.now() + 86400000, vault.seal(state, `state:${tenantId}:${id}`), 'browse', at());
+      await db.run('INSERT INTO conversations(id,tenant_id,token_hash,expires_at,state_enc,stage,created_at) VALUES(?,?,?,?,?,?,?)',
+        [id, tenantId, hash(token), Date.now() + 86400000, vault.seal(state, `state:${tenantId}:${id}`), 'browse', at()]);
       return { conversation_id: id, token };
     },
     authenticateConversation(token) {
-      return db.prepare('SELECT id,tenant_id FROM conversations WHERE token_hash=? AND expires_at>?').get(hash(token), Date.now()) || null;
+      return db.one('SELECT id,tenant_id FROM conversations WHERE token_hash=? AND expires_at>?', [hash(token), Date.now()]);
     },
-    conversation(tenantId, id) {
-      const row = db.prepare('SELECT * FROM conversations WHERE tenant_id=? AND id=?').get(tenantId, id);
+    async conversation(tenantId, id) {
+      const row = await db.one('SELECT * FROM conversations WHERE tenant_id=? AND id=?', [tenantId, id]);
       if (!row) throw new AppError(404, 'Conversation not found');
       return { id: row.id, tenant_id: row.tenant_id, state: vault.open(row.state_enc, `state:${tenantId}:${id}`) };
     },
-    saveState(tenantId, id, state) {
-      const count = db.prepare('UPDATE conversations SET state_enc=?,stage=? WHERE tenant_id=? AND id=?')
-        .run(vault.seal(state, `state:${tenantId}:${id}`), state.stage, tenantId, id).changes;
+    async saveState(tenantId, id, state) {
+      const count = await db.run('UPDATE conversations SET state_enc=?,stage=? WHERE tenant_id=? AND id=?',
+        [vault.seal(state, `state:${tenantId}:${id}`), state.stage, tenantId, id]);
       if (!count) throw new AppError(404, 'Conversation not found');
     },
-    listConversations(tenantId) {
-      return db.prepare('SELECT id,stage,created_at FROM conversations WHERE tenant_id=? ORDER BY created_at DESC LIMIT 200')
-        .all(tenantId).map(c => ({ ...c, human: c.stage === 'human' }));
+    async listConversations(tenantId) {
+      return (await db.all('SELECT id,stage,created_at FROM conversations WHERE tenant_id=? ORDER BY created_at DESC LIMIT 200', [tenantId]))
+        .map(c => ({ ...c, human: c.stage === 'human' }));
     },
-    revokeConversation(tenantId, id) {
-      api.conversation(tenantId, id);
-      db.prepare('UPDATE conversations SET token_hash=NULL WHERE tenant_id=? AND id=?').run(tenantId, id);
-      api.audit(tenantId, 'session_revoked', id);
+    async revokeConversation(tenantId, id) {
+      await api.conversation(tenantId, id);
+      await db.run('UPDATE conversations SET token_hash=NULL WHERE tenant_id=? AND id=?', [tenantId, id]);
+      await api.audit(tenantId, 'session_revoked', id);
     },
-    addMessage(tenantId, conversationId, role, text) {
+    async addMessage(tenantId, conversationId, role, text) {
       const id = randomUUID();
-      db.prepare('INSERT INTO messages VALUES(?,?,?,?,?,?)').run(id, tenantId, conversationId, role,
-        vault.seal(text, `message:${tenantId}:${id}`), at());
+      await db.run('INSERT INTO messages(id,tenant_id,conversation_id,role,text_enc,created_at) VALUES(?,?,?,?,?,?)',
+        [id, tenantId, conversationId, role, vault.seal(text, `message:${tenantId}:${id}`), at()]);
     },
-    messages(tenantId, conversationId) {
-      api.conversation(tenantId, conversationId);
-      return db.prepare('SELECT id,role,text_enc,created_at FROM messages WHERE tenant_id=? AND conversation_id=? ORDER BY rowid DESC LIMIT 200')
-        .all(tenantId, conversationId).reverse().map(m => ({ role: m.role, text: vault.open(m.text_enc, `message:${tenantId}:${m.id}`), created_at: m.created_at }));
+    async messages(tenantId, conversationId) {
+      await api.conversation(tenantId, conversationId);
+      const rows = await db.all('SELECT id,role,text_enc,created_at FROM messages WHERE tenant_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 200',
+        [tenantId, conversationId]);
+      return rows.reverse().map(m => ({ role: m.role, text: vault.open(m.text_enc, `message:${tenantId}:${m.id}`), created_at: m.created_at }));
     },
-    cachedEvent(tenantId, conversationId, eventId, bodyHash) {
-      const event = db.prepare('SELECT body_hash,response_enc FROM events WHERE tenant_id=? AND conversation_id=? AND event_id=?').get(tenantId, conversationId, eventId);
+    async cachedEvent(tenantId, conversationId, eventId, bodyHash) {
+      const event = await db.one('SELECT body_hash,response_enc FROM events WHERE tenant_id=? AND conversation_id=? AND event_id=?',
+        [tenantId, conversationId, eventId]);
       if (!event) return null;
       if (event.body_hash !== bodyHash) throw new AppError(409, 'Message ID already used for different content');
       return vault.open(event.response_enc, `event:${tenantId}:${conversationId}:${eventId}`);
@@ -217,12 +264,12 @@ export function createStore(dbPath, dataKey) {
     fingerprint(tenantId, conversationId, text) {
       return vault.fingerprint(text, `message:${tenantId}:${conversationId}`);
     },
-    saveEvent(tenantId, conversationId, eventId, bodyHash, response) {
-      db.prepare('INSERT INTO events VALUES(?,?,?,?,?)').run(tenantId, conversationId, eventId, bodyHash,
-        vault.seal(response, `event:${tenantId}:${conversationId}:${eventId}`));
+    async saveEvent(tenantId, conversationId, eventId, bodyHash, response) {
+      await db.run('INSERT INTO events(tenant_id,conversation_id,event_id,body_hash,response_enc) VALUES(?,?,?,?,?)',
+        [tenantId, conversationId, eventId, bodyHash, vault.seal(response, `event:${tenantId}:${conversationId}:${eventId}`)]);
     },
-    createOrderRequest(tenantId, conversationId, action) {
-      const p = api.getProduct(tenantId, action.sku), tenant = api.tenant(tenantId);
+    async createOrderRequest(tenantId, conversationId, action) {
+      const p = await api.getProduct(tenantId, action.sku), tenant = await api.tenant(tenantId);
       const quantity = action.quantity;
       if (!p || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 20 || p.stock < quantity) throw new AppError(409, 'Product no longer available');
       if (p.price_minor !== action.unit_price_minor || tenant.delivery_fee_minor !== action.delivery_fee_minor) throw new AppError(409, 'Quote changed; review your order again');
@@ -231,97 +278,102 @@ export function createStore(dbPath, dataKey) {
       cleanText(customer?.address, 'delivery address', 8, 500);
       if (typeof customer?.phone !== 'string' || !/^(?:\+?88)?01[3-9]\d{8}$/.test(customer.phone)) throw new AppError(400, 'Invalid phone');
       const id = randomUUID(), total = p.price_minor * quantity + tenant.delivery_fee_minor;
-      db.prepare('INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, tenantId, conversationId, p.sku, p.name, p.variant,
-        quantity, p.price_minor, tenant.delivery_fee_minor, total,
-        vault.seal(customer, `order:${tenantId}:${id}`), 'pending_seller_confirmation', at());
-      api.audit(tenantId, 'order_requested', id);
+      await db.run(`INSERT INTO orders(id,tenant_id,conversation_id,sku,product_name,product_variant,quantity,unit_price_minor,
+        delivery_fee_minor,total_minor,customer_enc,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [id, tenantId, conversationId, p.sku, p.name, p.variant, quantity, p.price_minor, tenant.delivery_fee_minor, total,
+        vault.seal(customer, `order:${tenantId}:${id}`), 'pending_seller_confirmation', at()]);
+      await api.audit(tenantId, 'order_requested', id);
       return api.getOrder(tenantId, id);
     },
-    getOrder(tenantId, id) {
-      const result = order(db.prepare('SELECT * FROM orders WHERE tenant_id=? AND id=?').get(tenantId, id));
+    async getOrder(tenantId, id, { forUpdate = false } = {}) {
+      const result = order(await db.one(`SELECT * FROM orders WHERE tenant_id=? AND id=?${forUpdate ? ' FOR UPDATE' : ''}`, [tenantId, id]));
       if (!result) throw new AppError(404, 'Order not found');
       return result;
     },
-    listOrders(tenantId) { return db.prepare('SELECT * FROM orders WHERE tenant_id=? ORDER BY created_at DESC LIMIT 200').all(tenantId).map(order); },
+    async listOrders(tenantId) {
+      return (await db.all('SELECT * FROM orders WHERE tenant_id=? ORDER BY created_at DESC LIMIT 200', [tenantId])).map(order);
+    },
     customerOrders(tenantId, conversationId) {
-      return db.prepare('SELECT id,status,sku,quantity,total_minor FROM orders WHERE tenant_id=? AND conversation_id=? ORDER BY created_at DESC LIMIT 10').all(tenantId, conversationId);
+      return db.all('SELECT id,status,sku,quantity,total_minor FROM orders WHERE tenant_id=? AND conversation_id=? ORDER BY created_at DESC LIMIT 10',
+        [tenantId, conversationId]);
     },
     decideOrder(tenantId, id, decision) {
-      return api.transaction(() => {
-        const current = api.getOrder(tenantId, id), target = decision === 'confirm' ? 'confirmed' : 'rejected';
+      return db.transaction(async () => {
+        const current = await api.getOrder(tenantId, id, { forUpdate: true });
+        const target = decision === 'confirm' ? 'confirmed' : 'rejected';
         if (current.status === target) return current;
         if (current.status !== 'pending_seller_confirmation') throw new AppError(409, 'Order already decided');
         if (target === 'confirmed') {
-          const changed = db.prepare('UPDATE products SET stock=stock-? WHERE tenant_id=? AND sku=? AND stock>=?')
-            .run(current.quantity, tenantId, current.sku, current.quantity).changes;
+          const changed = await db.run('UPDATE products SET stock=stock-? WHERE tenant_id=? AND sku=? AND stock>=?',
+            [current.quantity, tenantId, current.sku, current.quantity]);
           if (!changed) throw new AppError(409, 'Insufficient stock; request is still pending');
         }
-        db.prepare('UPDATE orders SET status=? WHERE tenant_id=? AND id=?').run(target, tenantId, id);
-        api.audit(tenantId, `order_${target}`, id);
+        await db.run('UPDATE orders SET status=? WHERE tenant_id=? AND id=?', [target, tenantId, id]);
+        await api.audit(tenantId, `order_${target}`, id);
         return api.getOrder(tenantId, id);
       });
     },
     enqueueMessenger(tenantId, events) {
-      return api.transaction(() => {
+      return db.transaction(async () => {
         for (const event of events) {
           const id = randomUUID();
-          db.prepare('INSERT OR IGNORE INTO inbox(id,tenant_id,provider_event_id,event_enc,created_at) VALUES(?,?,?,?,?)')
-            .run(id, tenantId, event.provider_event_id, vault.seal(event, `inbox:${tenantId}:${id}`), at());
+          await db.run(`INSERT INTO inbox(id,tenant_id,provider_event_id,event_enc,created_at) VALUES(?,?,?,?,?)
+            ON CONFLICT (tenant_id,provider_event_id) DO NOTHING`,
+          [id, tenantId, event.provider_event_id, vault.seal(event, `inbox:${tenantId}:${id}`), at()]);
         }
       });
     },
-    nextInbox(tenantId) {
-      const row = db.prepare("SELECT * FROM inbox WHERE tenant_id=? AND status='pending' ORDER BY rowid LIMIT 1").get(tenantId);
+    async nextInbox(tenantId) {
+      const row = await db.one("SELECT * FROM inbox WHERE tenant_id=? AND status='pending' ORDER BY seq LIMIT 1", [tenantId]);
       return row ? { ...row, event: vault.open(row.event_enc, `inbox:${tenantId}:${row.id}`) } : null;
     },
-    listInbox(tenantId) {
-      return db.prepare('SELECT id,status,created_at,event_enc FROM inbox WHERE tenant_id=? ORDER BY rowid DESC LIMIT 200')
-        .all(tenantId).map(row => ({ id: row.id, status: row.status, created_at: row.created_at,
-          event: vault.open(row.event_enc, `inbox:${tenantId}:${row.id}`) }));
+    async listInbox(tenantId) {
+      return (await db.all('SELECT id,status,created_at,event_enc FROM inbox WHERE tenant_id=? ORDER BY seq DESC LIMIT 200', [tenantId]))
+        .map(row => ({ id: row.id, status: row.status, created_at: row.created_at, event: vault.open(row.event_enc, `inbox:${tenantId}:${row.id}`) }));
     },
-    finishInbox(id, status = 'done') { db.prepare('UPDATE inbox SET status=? WHERE id=?').run(status, id); },
-    messengerConversation(tenantId, event) {
+    async finishInbox(id, status = 'done') { await db.run('UPDATE inbox SET status=? WHERE id=?', [status, id]); },
+    /** Must run inside a transaction. */
+    async messengerConversation(tenantId, event) {
       const senderHash = hash(event.sender_id);
-      let link = db.prepare('SELECT * FROM messenger_links WHERE tenant_id=? AND page_id=? AND sender_hash=?')
-        .get(tenantId, event.page_id, senderHash);
+      await db.lock(`messenger:${tenantId}:${event.page_id}:${senderHash}`);
+      const link = await db.one('SELECT * FROM messenger_links WHERE tenant_id=? AND page_id=? AND sender_hash=?', [tenantId, event.page_id, senderHash]);
       if (link && event.timestamp < link.last_inbound) {
         throw new AppError(409, 'Out-of-order message requires seller review');
       }
-      if (!link) {
-        const c = api.createConversation(tenantId);
-        // No customer bearer token is exposed for a provider-authenticated conversation.
-        db.prepare('UPDATE conversations SET token_hash=NULL WHERE tenant_id=? AND id=?').run(tenantId, c.conversation_id);
-        const context = `sender:${tenantId}:${c.conversation_id}`;
-        db.prepare('INSERT INTO messenger_links VALUES(?,?,?,?,?,?)').run(tenantId, event.page_id, senderHash,
-          vault.seal(event.sender_id, context), c.conversation_id, event.timestamp);
-        link = { conversation_id: c.conversation_id };
-      } else {
-        db.prepare('UPDATE messenger_links SET last_inbound=MAX(last_inbound,?) WHERE tenant_id=? AND page_id=? AND sender_hash=?')
-          .run(event.timestamp, tenantId, event.page_id, senderHash);
+      if (link) {
+        await db.run('UPDATE messenger_links SET last_inbound=GREATEST(last_inbound,?) WHERE tenant_id=? AND page_id=? AND sender_hash=?',
+          [event.timestamp, tenantId, event.page_id, senderHash]);
+        return link.conversation_id;
       }
-      return link.conversation_id;
+      const c = await api.createConversation(tenantId);
+      // No customer bearer token is exposed for a provider-authenticated conversation.
+      await db.run('UPDATE conversations SET token_hash=NULL WHERE tenant_id=? AND id=?', [tenantId, c.conversation_id]);
+      await db.run('INSERT INTO messenger_links(tenant_id,page_id,sender_hash,sender_enc,conversation_id,last_inbound) VALUES(?,?,?,?,?,?)',
+        [tenantId, event.page_id, senderHash, vault.seal(event.sender_id, `sender:${tenantId}:${c.conversation_id}`), c.conversation_id, event.timestamp]);
+      return c.conversation_id;
     },
-    addOutbox(tenantId, conversationId, inboxId, payload, status = 'preview') {
+    async addOutbox(tenantId, conversationId, inboxId, payload, status = 'preview') {
       const id = randomUUID();
-      db.prepare('INSERT OR IGNORE INTO outbox VALUES(?,?,?,?,?,?,?)').run(id, tenantId, conversationId, inboxId,
-        vault.seal(payload, `outbox:${tenantId}:${id}`), status, at());
+      await db.run(`INSERT INTO outbox(id,tenant_id,conversation_id,inbox_id,payload_enc,status,created_at) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT DO NOTHING`, [id, tenantId, conversationId, inboxId, vault.seal(payload, `outbox:${tenantId}:${id}`), status, at()]);
     },
-    listOutbox(tenantId) {
-      return db.prepare('SELECT * FROM outbox WHERE tenant_id=? ORDER BY rowid DESC LIMIT 100').all(tenantId)
+    async listOutbox(tenantId) {
+      return (await db.all('SELECT * FROM outbox WHERE tenant_id=? ORDER BY seq DESC LIMIT 100', [tenantId]))
         .map(row => ({ id: row.id, conversation_id: row.conversation_id, status: row.status, created_at: row.created_at,
           ...vault.open(row.payload_enc, `outbox:${tenantId}:${row.id}`) }));
     },
-    nextOutbox(tenantId) {
-      const row = db.prepare("SELECT * FROM outbox WHERE tenant_id=? AND status='pending' ORDER BY rowid LIMIT 1").get(tenantId);
+    async nextOutbox(tenantId) {
+      const row = await db.one("SELECT * FROM outbox WHERE tenant_id=? AND status='pending' ORDER BY seq LIMIT 1", [tenantId]);
       return row ? { ...row, payload: vault.open(row.payload_enc, `outbox:${tenantId}:${row.id}`) } : null;
     },
-    outboxStatus(id, status) { db.prepare('UPDATE outbox SET status=? WHERE id=?').run(status, id); },
+    async outboxStatus(id, status) { await db.run('UPDATE outbox SET status=? WHERE id=?', [status, id]); },
 
     // ---- Subscriptions, AI quota and manual (bKash/Nagad TrxID) payments ----
-    subscription(tenantId) {
-      if (!api.tenant(tenantId)) throw new AppError(404, 'Seller not found');
-      db.prepare("INSERT OR IGNORE INTO subscriptions VALUES(?,'free',NULL,'active',NULL,?,0,?)").run(tenantId, usageMonth(), at());
-      const row = db.prepare('SELECT * FROM subscriptions WHERE tenant_id=?').get(tenantId);
+    async subscription(tenantId) {
+      if (!await api.tenant(tenantId)) throw new AppError(404, 'Seller not found');
+      await db.run(`INSERT INTO subscriptions(tenant_id,plan,expires_at,status,suspended_reason,ai_month,ai_used,updated_at)
+        VALUES(?,'free',NULL,'active',NULL,?,0,?) ON CONFLICT (tenant_id) DO NOTHING`, [tenantId, usageMonth(), at()]);
+      const row = await db.one('SELECT * FROM subscriptions WHERE tenant_id=?', [tenantId]);
       const paidActive = row.plan !== 'free' && row.expires_at > Date.now();
       const effective = paidActive ? row.plan : 'free';
       const used = row.ai_month === usageMonth() ? row.ai_used : 0;
@@ -330,18 +382,20 @@ export function createStore(dbPath, dataKey) {
         expired: row.plan !== 'free' && !paidActive, status: row.status, suspended_reason: row.suspended_reason,
         ai_month: usageMonth(), ai_used: used, ai_limit: limit, ai_remaining: Math.max(0, limit - used) };
     },
-    isSuspended(tenantId) {
-      return db.prepare("SELECT 1 FROM subscriptions WHERE tenant_id=? AND status='suspended'").get(tenantId) !== undefined;
+    async isSuspended(tenantId) {
+      return Boolean(await db.one("SELECT 1 AS x FROM subscriptions WHERE tenant_id=? AND status='suspended'", [tenantId]));
     },
     /** Counts one Claude-written reply against this month's quota. Returns false when the quota is used up. */
-    recordAiReply(tenantId) {
-      const current = api.subscription(tenantId);
-      if (current.ai_remaining < 1) return false;
-      db.prepare('UPDATE subscriptions SET ai_month=?, ai_used=?, updated_at=? WHERE tenant_id=?')
-        .run(current.ai_month, current.ai_used + 1, at(), tenantId);
-      return true;
+    async recordAiReply(tenantId) {
+      const current = await api.subscription(tenantId);
+      const month = current.ai_month;
+      // Atomic: two parallel replies cannot both take the last unit of quota.
+      const changed = await db.run(`UPDATE subscriptions SET
+          ai_used = CASE WHEN ai_month=? THEN ai_used+1 ELSE 1 END, ai_month=?, updated_at=?
+        WHERE tenant_id=? AND (ai_month<>? OR ai_used<?)`, [month, month, at(), tenantId, month, current.ai_limit]);
+      return changed > 0;
     },
-    requestPayment(tenantId, input) {
+    async requestPayment(tenantId, input) {
       if (!input || typeof input !== 'object') throw new AppError(400, 'Invalid payment request');
       const plan = String(input.plan ?? ''), method = String(input.method ?? '').toLowerCase();
       if (!PAID_PLANS.includes(plan)) throw new AppError(400, 'Choose the Basic or Pro plan');
@@ -351,79 +405,94 @@ export function createStore(dbPath, dataKey) {
       let sender = String(input.sender ?? '').replace(/[\s-]/g, '');
       if (sender.startsWith('+880')) sender = '0' + sender.slice(4);
       if (!/^01[3-9]\d{8}$/.test(sender)) throw new AppError(400, 'Enter the Bangladesh mobile number you paid from');
-      return api.transaction(() => {
-        api.subscription(tenantId);
-        if (api.isSuspended(tenantId)) throw new AppError(403, 'Account suspended');
-        if (db.prepare("SELECT 1 FROM payments WHERE tenant_id=? AND status='pending'").get(tenantId)) {
-          throw new AppError(409, 'You already have a payment waiting for verification');
-        }
-        if (db.prepare('SELECT 1 FROM payments WHERE method=? AND trx_id=?').get(method, trxId)) {
-          throw new AppError(409, 'This transaction ID has already been submitted');
-        }
-        const id = randomUUID();
-        db.prepare("INSERT INTO payments VALUES(?,?,?,?,?,?,?,'pending',NULL,?,NULL)")
-          .run(id, tenantId, plan, PLANS[plan].price_minor, method, trxId, vault.seal(sender, `payment:${tenantId}:${id}`), at());
-        api.audit(tenantId, 'payment_submitted', id);
-        return api.payment(id);
-      });
+      try {
+        return await db.transaction(async () => {
+          await db.lock(`tenant:${tenantId}`);
+          await api.subscription(tenantId);
+          if (await api.isSuspended(tenantId)) throw new AppError(403, 'Account suspended');
+          if (await db.one("SELECT 1 AS x FROM payments WHERE tenant_id=? AND status='pending'", [tenantId])) {
+            throw new AppError(409, 'You already have a payment waiting for verification');
+          }
+          if (await db.one('SELECT 1 AS x FROM payments WHERE method=? AND trx_id=?', [method, trxId])) {
+            throw new AppError(409, 'This transaction ID has already been submitted');
+          }
+          const id = randomUUID();
+          await db.run(`INSERT INTO payments(id,tenant_id,plan,amount_minor,method,trx_id,sender_enc,status,reason,created_at,decided_at)
+            VALUES(?,?,?,?,?,?,?,'pending',NULL,?,NULL)`,
+          [id, tenantId, plan, PLANS[plan].price_minor, method, trxId, vault.seal(sender, `payment:${tenantId}:${id}`), at()]);
+          await api.audit(tenantId, 'payment_submitted', id);
+          return api.payment(id);
+        });
+      } catch (error) {
+        // A parallel submission of the same TrxID (another seller) loses the unique-index race.
+        if (isUniqueViolation(error)) throw new AppError(409, 'This transaction ID has already been submitted');
+        throw error;
+      }
     },
-    payment(id) {
-      const row = db.prepare('SELECT * FROM payments WHERE id=?').get(id);
+    async payment(id) {
+      const row = await db.one('SELECT * FROM payments WHERE id=?', [id]);
       if (!row) throw new AppError(404, 'Payment not found');
       const { sender_enc, ...rest } = row;
       return { ...rest, sender: vault.open(sender_enc, `payment:${row.tenant_id}:${row.id}`) };
     },
-    listPayments({ tenantId = null, status = null } = {}) {
+    async listPayments({ tenantId = null, status = null } = {}) {
       if (status && !['pending', 'approved', 'rejected'].includes(status)) throw new AppError(400, 'Invalid status');
-      const rows = db.prepare(`SELECT id FROM payments WHERE (?1 IS NULL OR tenant_id=?1) AND (?2 IS NULL OR status=?2)
-        ORDER BY created_at DESC LIMIT 200`).all(tenantId, status);
-      return rows.map(row => api.payment(row.id));
+      const where = [], params = [];
+      if (tenantId) { where.push('tenant_id=?'); params.push(tenantId); }
+      if (status) { where.push('status=?'); params.push(status); }
+      const rows = await db.all(`SELECT id FROM payments ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+        ORDER BY created_at DESC LIMIT 200`, params);
+      return Promise.all(rows.map(row => api.payment(row.id)));
     },
-    decidePayment(id, decision, reason = null) {
+    async decidePayment(id, decision, reason = null) {
       if (!['approve', 'reject'].includes(decision)) throw new AppError(400, 'Invalid decision');
       const note = decision === 'reject' ? cleanText(reason, 'reason', 3, 200) : null;
-      return api.transaction(() => {
-        const current = api.payment(id);
-        if (current.status !== 'pending') throw new AppError(409, 'Payment already decided');
+      return db.transaction(async () => {
+        const locked = await db.one('SELECT tenant_id,status FROM payments WHERE id=? FOR UPDATE', [id]);
+        if (!locked) throw new AppError(404, 'Payment not found');
+        if (locked.status !== 'pending') throw new AppError(409, 'Payment already decided');
+        await db.lock(`tenant:${locked.tenant_id}`);
+        const current = await api.payment(id);
         if (decision === 'approve') {
-          const sub = api.subscription(current.tenant_id);
+          const sub = await api.subscription(current.tenant_id);
           const start = sub.effective_plan === current.plan && sub.expires_at ? sub.expires_at : Date.now();
-          db.prepare('UPDATE subscriptions SET plan=?, expires_at=?, updated_at=? WHERE tenant_id=?')
-            .run(current.plan, start + PLAN_DAYS * DAY_MS, at(), current.tenant_id);
+          await db.run('UPDATE subscriptions SET plan=?, expires_at=?, updated_at=? WHERE tenant_id=?',
+            [current.plan, start + PLAN_DAYS * DAY_MS, at(), current.tenant_id]);
         }
-        db.prepare('UPDATE payments SET status=?, reason=?, decided_at=? WHERE id=?')
-          .run(decision === 'approve' ? 'approved' : 'rejected', note, at(), id);
-        api.audit(current.tenant_id, `payment_${decision === 'approve' ? 'approved' : 'rejected'}`, id);
+        await db.run('UPDATE payments SET status=?, reason=?, decided_at=? WHERE id=?',
+          [decision === 'approve' ? 'approved' : 'rejected', note, at(), id]);
+        await api.audit(current.tenant_id, `payment_${decision === 'approve' ? 'approved' : 'rejected'}`, id);
         return api.payment(id);
       });
     },
     /** Admin: set a plan for a number of days (free ignores days). */
-    setPlan(tenantId, plan, days = PLAN_DAYS) {
+    async setPlan(tenantId, plan, days = PLAN_DAYS) {
       if (!PLANS[plan]) throw new AppError(400, 'Invalid plan');
       if (plan !== 'free' && (!Number.isSafeInteger(days) || days < 1 || days > 366)) throw new AppError(400, 'Days must be 1–366');
-      api.subscription(tenantId);
-      db.prepare('UPDATE subscriptions SET plan=?, expires_at=?, updated_at=? WHERE tenant_id=?')
-        .run(plan, plan === 'free' ? null : Date.now() + days * DAY_MS, at(), tenantId);
-      api.audit(tenantId, `plan_set_${plan}`, tenantId);
+      await api.subscription(tenantId);
+      await db.run('UPDATE subscriptions SET plan=?, expires_at=?, updated_at=? WHERE tenant_id=?',
+        [plan, plan === 'free' ? null : Date.now() + days * DAY_MS, at(), tenantId]);
+      await api.audit(tenantId, `plan_set_${plan}`, tenantId);
       return api.subscription(tenantId);
     },
-    setSuspended(tenantId, suspended, reason = null) {
+    async setSuspended(tenantId, suspended, reason = null) {
       const note = suspended ? cleanText(reason, 'reason', 3, 200) : null;
-      api.subscription(tenantId);
-      db.prepare('UPDATE subscriptions SET status=?, suspended_reason=?, updated_at=? WHERE tenant_id=?')
-        .run(suspended ? 'suspended' : 'active', note, at(), tenantId);
-      api.audit(tenantId, suspended ? 'seller_suspended' : 'seller_reactivated', tenantId);
+      await api.subscription(tenantId);
+      await db.run('UPDATE subscriptions SET status=?, suspended_reason=?, updated_at=? WHERE tenant_id=?',
+        [suspended ? 'suspended' : 'active', note, at(), tenantId]);
+      await api.audit(tenantId, suspended ? 'seller_suspended' : 'seller_reactivated', tenantId);
       return api.subscription(tenantId);
     },
-    sellerStats(tenantId) {
-      const count = sql => db.prepare(sql).get(tenantId).n;
-      return {
-        products: count('SELECT COUNT(*) n FROM products WHERE tenant_id=?'),
-        orders: count('SELECT COUNT(*) n FROM orders WHERE tenant_id=?'),
-        conversations: count('SELECT COUNT(*) n FROM conversations WHERE tenant_id=?'),
-      };
+    async sellerStats(tenantId) {
+      const row = await db.one(`SELECT
+        (SELECT COUNT(*)::int FROM products WHERE tenant_id=?) AS products,
+        (SELECT COUNT(*)::int FROM orders WHERE tenant_id=?) AS orders,
+        (SELECT COUNT(*)::int FROM conversations WHERE tenant_id=?) AS conversations`, [tenantId, tenantId, tenantId]);
+      return { products: row.products, orders: row.orders, conversations: row.conversations };
     },
-    close() { db.close(); },
+    /** Readiness probe for the hosting platform. */
+    async ping() { await db.one('SELECT 1 AS ok'); return true; },
+    close: () => db.close(),
   };
   return api;
 }

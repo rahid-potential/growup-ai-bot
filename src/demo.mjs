@@ -11,8 +11,10 @@ export const DEMO_PRODUCTS = [
 ];
 
 /** Creates the demo seller and products. Returns { tenant, token }. */
-export function seedDemoShop(store) {
-  const { tenant, token } = store.createTenant({ name: DEMO_SHOP_NAME, delivery_fee_minor: 6000 });
-  for (const product of DEMO_PRODUCTS) store.upsertProduct(tenant.id, product);
-  return { tenant, token };
+export async function seedDemoShop(store) {
+  return store.transaction(async () => {
+    const { tenant, token } = await store.createTenant({ name: DEMO_SHOP_NAME, delivery_fee_minor: 6000 });
+    for (const product of DEMO_PRODUCTS) await store.upsertProduct(tenant.id, product);
+    return { tenant, token };
+  });
 }

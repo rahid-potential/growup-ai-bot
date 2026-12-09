@@ -8,7 +8,7 @@ async function main() {
   try {
     config = JSON.parse(await readFile(new URL('../.local-credentials.json', import.meta.url), 'utf8'));
   } catch {
-    throw new Error('Run npm run setup first, then start the server with npm start in another terminal.');
+    throw new Error('Run npm run setup first, then start the server with npm run core in another terminal.');
   }
   const base = new URL(config.base_url);
   if (base.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) {
@@ -79,7 +79,7 @@ async function main() {
       }
     }).catch((error) => {
       console.error(`Error: ${error.message}`);
-      if (error.cause?.code === 'ECONNREFUSED') console.error('Start the server in another terminal: npm start');
+      if (error.cause?.code === 'ECONNREFUSED') console.error('Start the server in another terminal: npm run core');
     }).finally(() => { if (!closed) rl.prompt(); });
   });
   rl.on('close', () => { closed = true; clearInterval(timer); console.log('\nChat closed.'); });
@@ -88,6 +88,6 @@ async function main() {
 
 main().catch((error) => {
   console.error(`Chat could not start: ${error.message}`);
-  if (error.cause?.code === 'ECONNREFUSED') console.error('Start the server in another terminal: npm start');
+  if (error.cause?.code === 'ECONNREFUSED') console.error('Start the server in another terminal: npm run core');
   process.exitCode = 1;
 });

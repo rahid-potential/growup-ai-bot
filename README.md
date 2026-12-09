@@ -6,7 +6,7 @@ This package is a working local prototype, not a completed commercial SaaS or an
 
 ## Run the complete demonstration
 
-Install **Node.js 22.16+** (24 recommended). No paid account is needed for the local demo. The graphical seller portal is described in [PORTAL_README.md](PORTAL_README.md).
+Install **Node.js 22.16+** and run `npm install` once. No paid account is needed for the local demo. To put it online (Supabase + Railway), see [DEPLOY.md](DEPLOY.md). The graphical seller portal is described in [PORTAL_README.md](PORTAL_README.md).
 
 ```bash
 node --version
@@ -15,7 +15,7 @@ npm run demo
 npm test
 ```
 
-The demo starts its own temporary HTTP server and in-memory database, uses fictional customer details, and demonstrates a purchase, seller approval, stock updates, cross-seller denial, and human handoff. It makes no external requests. Node may print an experimental warning for its built-in SQLite module.
+The demo starts its own temporary HTTP server and in-memory database, uses fictional customer details, and demonstrates a purchase, seller approval, stock updates, cross-seller denial, and human handoff. It makes no external requests.
 
 ## Run an interactive bot
 
@@ -23,7 +23,7 @@ From the extracted project folder:
 
 ```bash
 npm run setup
-npm start
+npm run core
 ```
 
 In a second terminal in the same folder:
@@ -128,7 +128,7 @@ See [the Messenger setup guide](docs/MESSENGER.md). The package includes:
 - An outbound Send API helper, with one attempt and ambiguous failures marked for review.
 - A conservative 24-hour reply limit. No proactive marketing, message tags, or special ad-window handling.
 
-The server binds to loopback. For a controlled Meta test, expose **only** `/webhooks/messenger` through an HTTPS reverse proxy/tunnel. Never forward the entire local API. Meta credentials, permissions, Page subscription, and public-use approval are separate from writing this code. The course can be demonstrated locally while access is being arranged. Use the seller `inbox` command to review incoming events, including stale messages and processing failures; these are not silently retried after acknowledgement.
+The core API binds to loopback. Online, the Railway deployment exposes the webhook at `https://<your-domain>/webhooks/messenger` (the portal forwards only that route). For a local Meta test, expose **only** `/webhooks/messenger` through an HTTPS tunnel. Never forward the entire local API. Meta credentials, permissions, Page subscription, and public-use approval are separate from writing this code. The course can be demonstrated locally while access is being arranged. Use the seller `inbox` command to review incoming events, including stale messages and processing failures; these are not silently retried after acknowledgement.
 
 ## Implemented safeguards and limits
 
@@ -150,7 +150,8 @@ Field encryption protects a stolen database file when the key is separate. It do
 
 ```text
 src/server.mjs       HTTP API, authorization, bot orchestration, inbox/outbox worker
-src/store.mjs        SQLite persistence, tenant scoping, encryption and stock transactions
+src/store.mjs        Postgres persistence, tenant scoping, encryption and stock transactions
+src/db.mjs           Postgres access: Supabase via pg, or embedded PGlite locally/tests
 src/security.mjs     Validation, crypto helpers, quotas and request parsing
 src/engine.mjs       Deterministic bilingual shopping conversation
 src/intent.mjs       Optional AI search-only adapter

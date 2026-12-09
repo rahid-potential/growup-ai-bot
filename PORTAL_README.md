@@ -1,14 +1,16 @@
-# GrowUp AI V1 — local full-stack MVP
+# GrowUp AI V1 — full-stack MVP
 
-Requires Node.js 22.16 or newer (Node 24 recommended). From the project folder:
+To put it online (Supabase database + Railway hosting), follow **[DEPLOY.md](DEPLOY.md)**.
+
+Runs locally with Node.js 22.16 or newer. From the project folder:
 
 ```bash
-npm install        # once: installs the Anthropic SDK (the only dependency)
-npm run setup      # once: creates .env, a private database and a demo shop
+npm install        # once: installs dependencies (Anthropic SDK, Postgres driver, embedded Postgres)
+npm run setup      # once: creates .env, a private local database and a demo shop
 npm run portal     # then open http://127.0.0.1:3100
 ```
 
-The first portal launch writes random seller and administrator passwords to `data/portal-login.txt`. Do not share that file. If setup was already run but the login file or `.local-credentials.json` is missing, the portal creates a fresh demo shop and new logins instead of failing. `npm test` runs the 54 automated tests.
+Locally the database is an embedded Postgres (PGlite) in `data/pglite`, so no database server is needed. Set `DATABASE_URL` in `.env` to use Supabase instead. The first portal launch writes random seller and administrator passwords to `data/portal-login.txt`. Do not share that file. If setup was already run but the login file or `.local-credentials.json` is missing, the portal creates a fresh demo shop and new logins instead of failing. `npm test` runs the 55 automated tests.
 
 Opening the portal shows the public landing page (English/বাংলা switch, features, pricing, FAQ). "Sign in" and "Start free" lead to the account forms.
 
@@ -63,4 +65,4 @@ Products → **Import CSV**. Columns: `sku,name,variant,price,stock,keywords`. P
 Sign in as seller, open Products, import `docs/sample-products.csv` or add/edit a variant, open Bot playground, start an English or Bangla conversation, ask a question such as `kalo tshirt ache?`, enter `/catalog`, `/buy TSHIRT-BLK-M 1`, then fictional name, phone, address and `/confirm`. Open Orders and accept the request. Inventory is updated transactionally. Use `/human` in a conversation to test seller replies and resume in Live inbox. Register a separate seller to test isolation. Sign out and use admin credentials to view the account directory.
 
 ## Boundaries
-This is a local, functional MVP, not a production SaaS. It uses vanilla JS/CSS, Node HTTP and SQLite, not the Next.js/PostgreSQL stack named in the proposal (planned for production). It has no automated Facebook OAuth, multi-page live routing, automatic payment-gateway billing, Messenger image attachments, email verification, MFA, or production monitoring. The Messenger adapter supports one manually configured test Page; the portal does not expose the webhook publicly. For signed webhook tests or a controlled Meta setup, use `npm start` separately (do not run both processes against the same DB simultaneously), and follow docs/MESSENGER.md. Human replies from the portal are local only. Dashboard metrics are derived from the bounded API lists, not complete historical analytics. No production security guarantee. Use fictional data. Local HTTP only; do not expose this portal to the internet. Before commercial launch implement HTTPS, production identity, CSRF/session lifecycle review, managed secrets, distributed workers, PostgreSQL tenant policies, backups, OAuth, Meta approval, privacy/deletion workflows, and independent security/load testing.
+A functional MVP, not a hardened commercial SaaS. Stack: vanilla JS/CSS, Node HTTP and PostgreSQL (Supabase online, embedded PGlite locally). Online it runs as one Railway service behind HTTPS with Secure/HttpOnly/SameSite=Strict cookies, host and origin checks, login rate limits, encrypted customer data and private-schema tables with row-level security. Not included: automated Facebook OAuth, multi-page live routing, automatic payment-gateway billing, Messenger image attachments, email verification, password reset by email, MFA, monitoring/alerting, or database backups beyond what Supabase provides. Rate limits and the Messenger worker are per process, so run **one** Railway instance. Dashboard metrics come from bounded API lists, not full historical analytics. Before a commercial launch: independent security and load testing, privacy/deletion workflows, Meta app review, and backup/restore drills.

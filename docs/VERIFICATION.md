@@ -50,4 +50,4 @@ npm test
 npm run demo
 ```
 
-For interactive testing, run `npm run setup`, start with `npm start`, then use `npm run chat` and the seller commands described in the README. Keep generated credentials and data outside any submitted source archive.
+For interactive testing, run `npm run setup`, start with `npm run core`, then use `npm run chat` and the seller commands described in the README. Keep generated credentials and data outside any submitted source archive.
