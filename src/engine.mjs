@@ -1,0 +1,317 @@
+/**
+ * Pure commerce conversation state machine.
+ * The language model cannot set prices, quantities, customer details, or order status.
+ * The caller must supply only the authenticated shop's products and customer's orders.
+ */
+const STAGES = new Set(['browse', 'name', 'phone', 'address', 'confirm', 'human']);
+const DIGITS = '০১২৩৪৫৬৭৮৯';
+const MAX_QUANTITY = 20;
+
+export function normalizeDigits(value) {
+  return String(value).replace(/[০-৯]/g, digit => String(DIGITS.indexOf(digit)));
+}
+
+const normalize = value => normalizeDigits(value).normalize('NFKC').toLowerCase().trim();
+// Drop English contractions first so "what's" / "I'm" never become the sizes S / M.
+const stripContractions = value => value.replace(/n['’]t\b/gu, '').replace(/['’](?:s|m|ll|re|ve|d)\b/gu, '');
+const words = value => stripContractions(normalize(value)).match(/[\p{L}\p{M}\p{N}_]+/gu) ?? [];
+
+const GREETING = /^(?:hi|hello|hey|start|salam|assalamu[ -]?alaikum|হাই|হ্যালো|সালাম|আসসালামু আলাইকুম)[!.\s]*$/i;
+const ACKNOWLEDGEMENT = /^(?:thanks?(?: you)?|thank u|thx|ty|ok(?:ay|k)?|fine|great|nice|got it|accha|acha|achha|thik ache|ধন্যবাদ|ঠিক আছে|আচ্ছা|👍)[!.\s]*$/iu;
+const HUMAN_REQUEST = /^(?:human|agent|seller|talk to (?:a |the )?(?:human|seller)|মানুষ|বিক্রেতা)$/i;
+const COD_QUESTION = /^(?:cod|cash on delivery|payment|ক্যাশ অন ডেলিভারি|পেমেন্ট)[?!.\s]*$/i;
+const isDeliveryQuestion = raw => /(?:delivery|shipping|ডেলিভারি)/iu.test(raw) && /(?:charge|fee|cost|koto|dam|খরচ|চার্জ|কত)/iu.test(raw);
+
+/** True only for free-text questions in the browse stage: the one place Claude may write the reply. */
+export function needsAi(text, state) {
+  const stage = state && STAGES.has(state.stage) ? state.stage : 'browse';
+  const raw = String(text ?? '').trim();
+  if (stage !== 'browse' || !raw || raw.startsWith('/')) return false;
+  return !GREETING.test(raw) && !ACKNOWLEDGEMENT.test(raw) && !HUMAN_REQUEST.test(raw) &&
+    !COD_QUESTION.test(raw) && !isDeliveryQuestion(raw);
+}
+const amount = value => `BDT ${(value / 100).toFixed(2)}`;
+const choose = (language, english, bangla) => language === 'bn' ? bangla : english;
+
+const COLOURS = [
+  ['black', 'kalo', 'কালো'], ['blue', 'nil', 'neel', 'নীল'],
+  ['red', 'lal', 'লাল'], ['white', 'shada', 'sada', 'সাদা'],
+  ['green', 'sobuj', 'shobuj', 'সবুজ'], ['pink', 'golapi', 'গোলাপি'],
+  ['yellow', 'holud', 'হলুদ'], ['brown', 'বাদামি'], ['grey', 'gray', 'ধূসর'],
+];
+const SIZES = [
+  ['xs'], ['s', 'small', 'ছোট'], ['m', 'medium', 'মিডিয়াম', 'মাঝারি'],
+  ['l', 'large', 'লার্জ'], ['xl'], ['xxl', '2xl'], ['xxxl', '3xl'],
+];
+const STOP_WORDS = new Set(words(
+  'a an the this that is are have has do you your i me my want need please can could ' +
+  'show tell about available availability price cost stock size colour color of for to in ' +
+  'buy order how much what any ache ase achey achee asey ache naki ki koto dam daam ' +
+  'lagbe chai chay den diben ta eta ekta ekti amake amar apnar apnader korbo korte ' +
+  'আছে কি দাম কত চাই দেখান দেখাও কিনতে কিনবো নিব নেব একটা একটি আপনার আপনাদের আমাকে আমার'
+));
+
+function productWords(product) {
+  return new Set(words([product.sku, product.name, product.variant, ...(product.keywords ?? [])].join(' ')));
+}
+
+/** Explicit colour/size constraints must not silently become a different variant. */
+function attributeCompatible(text, product) {
+  const queryWords = new Set(words(text));
+  const available = productWords(product);
+  for (const group of [...COLOURS, ...SIZES]) {
+    if (group.some(word => queryWords.has(word)) && !group.some(word => available.has(word))) return false;
+  }
+  return true;
+}
+
+function lexicalMatches(text, products) {
+  const query = normalize(text);
+  const queryWords = words(text).filter(word => !STOP_WORDS.has(word) && !/^\d+$/.test(word));
+  const scored = products.map(product => {
+    const available = productWords(product);
+    const exactSku = query.includes(normalize(product.sku));
+    const score = exactSku ? 1000 : queryWords.filter(word => available.has(word)).length;
+    return { product, score };
+  }).filter(({ product, score }) => score > 0 && attributeCompatible(text, product));
+  return scored.sort((a, b) => b.score - a.score).map(item => item.product).slice(0, 5);
+}
+
+function listItems(products, language) {
+  if (!products.length) return choose(language, 'There are no products in this catalogue yet.', 'এই ক্যাটালগে এখনো কোনো পণ্য নেই।');
+  const lines = products.map(product =>
+    // Customers see price and whether an item is available, never the stock count.
+    `${product.sku} | ${product.name} | ${product.variant || '-'} | ${amount(product.price_minor)}` +
+    (product.stock > 0 ? '' : ` | ${choose(language, 'Out of stock', 'স্টক শেষ')}`)
+  );
+  // Leave room for the caller's instructions within Messenger's text-message limit.
+  // Keep every displayed product line complete: never clip a SKU, name or variant.
+  const budget = 1400;
+  if (lines.join('\n').length <= budget) return lines.join('\n');
+  const footer = count => choose(language,
+    `Showing ${count} of ${products.length} items in this list. Search by product name or exact SKU to narrow the results.`,
+    `এই তালিকার ${products.length}টি পণ্যের মধ্যে ${count}টি দেখানো হয়েছে। নির্দিষ্ট পণ্য পেতে নাম বা সম্পূর্ণ SKU দিয়ে খুঁজুন।`);
+  const visible = [];
+  let length = 0;
+  for (const line of lines) {
+    const nextLength = length + (visible.length ? 1 : 0) + line.length;
+    if (nextLength + 1 + footer(visible.length + 1).length > budget) break;
+    visible.push(line);
+    length = nextLength;
+  }
+  return [...visible, footer(visible.length)].join('\n');
+}
+
+function help(language) {
+  return choose(language,
+    'I’m this shop’s automated assistant. I can help with products and cash-on-delivery order requests.\n' +
+    '/catalog — see products\n/buy SKU [quantity] — start an order request\n' +
+    '/orders — see your requests\n/human — ask the seller\n/cancel — discard the current draft\n' +
+    '/lang bn or /lang en — choose language\nAsk a product question in English, Bangla, or Banglish.',
+    'আমি এই দোকানের স্বয়ংক্রিয় সহকারী। পণ্য এবং ক্যাশ অন ডেলিভারি অর্ডারের অনুরোধে সাহায্য করি।\n' +
+    '/catalog — পণ্য দেখুন\n/buy SKU [quantity] — অর্ডারের অনুরোধ শুরু করুন\n' +
+    '/orders — আপনার অনুরোধগুলো দেখুন\n/human — বিক্রেতার সাহায্য নিন\n/cancel — বর্তমান খসড়া বাতিল করুন\n' +
+    '/lang bn বা /lang en — ভাষা বদলান\nবাংলা, ইংরেজি বা বাংলিশে পণ্য সম্পর্কে প্রশ্ন করতে পারেন।'
+  );
+}
+
+function summary(state, product, language) {
+  const cart = state.cart;
+  const total = cart.unit_price_minor * cart.quantity + cart.delivery_fee_minor;
+  return choose(language,
+    `Please review your request:\n${product.name} (${product.variant})\nSKU: ${cart.sku}\n` +
+    `Quantity: ${cart.quantity}\nUnit price: ${amount(cart.unit_price_minor)}\n` +
+    `Delivery: ${amount(cart.delivery_fee_minor)}\nTotal: ${amount(total)}\n` +
+    `Payment: cash on delivery\nName: ${state.customer.name}\nPhone: ${state.customer.phone}\n` +
+    `Address: ${state.customer.address}\n` +
+    'Send /confirm to submit these details to the seller, or /cancel to discard them. ' +
+    'Seller approval is required. Stock is not reserved and no payment is taken here.',
+    `আপনার অনুরোধটি যাচাই করুন:\n${product.name} (${product.variant})\nSKU: ${cart.sku}\n` +
+    `পরিমাণ: ${cart.quantity}\nএকক মূল্য: ${amount(cart.unit_price_minor)}\n` +
+    `ডেলিভারি: ${amount(cart.delivery_fee_minor)}\nমোট: ${amount(total)}\n` +
+    `পেমেন্ট: ক্যাশ অন ডেলিভারি\nনাম: ${state.customer.name}\nফোন: ${state.customer.phone}\n` +
+    `ঠিকানা: ${state.customer.address}\n` +
+    'বিক্রেতার কাছে এই তথ্য পাঠাতে /confirm লিখুন। বাতিল করতে /cancel লিখুন। ' +
+    'বিক্রেতার অনুমোদন প্রয়োজন। পণ্য সংরক্ষিত হয়নি এবং এখানে কোনো পেমেন্ট নেওয়া হচ্ছে না।'
+  );
+}
+
+function freshState(language) {
+  return { stage: 'browse', language, unknown_count: 0 };
+}
+
+export function advanceConversation({ text, state, products = [], tenant, orders = [], intent = null }) {
+  const current = state && STAGES.has(state.stage) ? structuredClone(state) : freshState('en');
+  current.language = current.language === 'bn' ? 'bn' : 'en';
+  const raw = String(text ?? '').trim();
+  const command = normalizeDigits(raw);
+
+  // A customer message can never undo a seller handoff, even through a command.
+  if (current.stage === 'human') return { reply: null, state: current };
+  if (current.stage === 'browse' && /[\u0980-\u09ff]/u.test(raw)) current.language = 'bn';
+  let language = current.language;
+  const answer = reply => ({ reply, state: current });
+
+  if (/^\/lang(?:\s|$)/i.test(command)) {
+    const match = /^\/lang\s+(bn|en)$/i.exec(command);
+    if (!match) return answer('Use /lang bn or /lang en.');
+    current.language = language = match[1].toLowerCase();
+    return answer(choose(language, 'Language changed to English.', 'এখন থেকে বাংলায় উত্তর দেওয়া হবে।'));
+  }
+
+  if (/^\/human$/i.test(command) || HUMAN_REQUEST.test(command)) {
+    current.stage = 'human';
+    return answer(choose(language,
+      'I have passed this conversation to the seller. Automated replies are paused. Your next messages will be saved for the seller to review.',
+      'কথোপকথনটি বিক্রেতার কাছে দেওয়া হয়েছে। স্বয়ংক্রিয় উত্তর বন্ধ আছে। আপনার পরের বার্তাগুলো বিক্রেতার জন্য রাখা হবে।'));
+  }
+  if (/^\/cancel$/i.test(command)) return {
+    reply: choose(language, 'The current draft is discarded. Existing submitted requests are unchanged. Use /catalog to continue.', 'বর্তমান খসড়া বাতিল হয়েছে। আগে জমা দেওয়া অনুরোধ অপরিবর্তিত আছে। চালিয়ে যেতে /catalog লিখুন।'),
+    state: freshState(language),
+  };
+  if (/^\/help$/i.test(command)) return answer(help(language));
+  if (/^\/catalog$/i.test(command)) return answer(
+    listItems(products.slice(0, 30), language) + '\n' +
+    choose(language, 'To choose a specific variant: /buy SKU 1. A catalogue listing does not reserve stock.', 'নির্দিষ্ট ভ্যারিয়েন্ট নিতে লিখুন: /buy SKU 1। তালিকা দেখলে পণ্য সংরক্ষিত হয় না।')
+  );
+  if (/^\/orders$/i.test(command)) return answer(orders.length
+    ? orders.slice(-10).map(order => `${order.id} | ${order.sku} × ${order.quantity} | ${amount(order.total_minor)} | ${order.status}`).join('\n')
+    : choose(language, 'There are no order requests in this conversation.', 'এই কথোপকথনে কোনো অর্ডারের অনুরোধ নেই।'));
+
+  if (/^\/buy(?:\s|$)/i.test(command)) {
+    if (current.stage !== 'browse') return answer(choose(language, 'Finish the current draft or send /cancel before starting another.', 'নতুন অনুরোধের আগে বর্তমান খসড়া শেষ করুন অথবা /cancel লিখুন।'));
+    const match = /^\/buy\s+([A-Z0-9_-]{1,40})(?:\s+(\d{1,5}))?$/i.exec(command);
+    const quantity = match ? Number(match[2] ?? 1) : 0;
+    if (!match || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > MAX_QUANTITY) return answer(choose(language,
+      `Use /buy SKU quantity, with a whole quantity from 1 to ${MAX_QUANTITY}. Example: /buy TSHIRT-BLK-M 1`,
+      `লিখুন /buy SKU quantity। পরিমাণ 1 থেকে ${MAX_QUANTITY}-এর মধ্যে পূর্ণসংখ্যা হতে হবে। উদাহরণ: /buy TSHIRT-BLK-M 1`));
+    const product = products.find(item => item.sku === match[1].toUpperCase());
+    if (!product) return answer(choose(language, 'That SKU is not in this shop’s catalogue. Use /catalog to select a listed variant.', 'এই SKU দোকানের ক্যাটালগে নেই। তালিকাভুক্ত ভ্যারিয়েন্ট বাছতে /catalog লিখুন।'));
+    if (product.stock < quantity) return answer(choose(language,
+      product.stock > 0 ? `Sorry, we do not have ${quantity} of ${product.sku} available right now. Please choose a smaller quantity or send /human to ask the seller.` : `Sorry, ${product.sku} is out of stock right now. Send /human to ask the seller when it will be back.`,
+      product.stock > 0 ? `দুঃখিত, এই মুহূর্তে ${product.sku} ${quantity}টি নেই। কম পরিমাণ বাছুন অথবা বিক্রেতাকে জিজ্ঞেস করতে /human লিখুন।` : `দুঃখিত, ${product.sku} এখন স্টকে নেই। কবে আসবে জানতে /human লিখুন।`));
+    current.cart = { sku: product.sku, quantity, unit_price_minor: product.price_minor, delivery_fee_minor: tenant.delivery_fee_minor };
+    current.customer = {};
+    current.stage = 'name';
+    return answer(choose(language,
+      `${product.name} (${product.variant}), quantity ${quantity}. Unit price: ${amount(product.price_minor)}; delivery: ${amount(tenant.delivery_fee_minor)}.\nWhat name should the seller use for this order request? You can send /cancel at any time.`,
+      `${product.name} (${product.variant}), পরিমাণ ${quantity}। একক মূল্য: ${amount(product.price_minor)}; ডেলিভারি: ${amount(tenant.delivery_fee_minor)}।\nঅর্ডারের অনুরোধে কোন নাম ব্যবহার করবেন? যেকোনো সময় /cancel লিখতে পারেন।`));
+  }
+
+  if (current.stage === 'name') {
+    if (!/^[\p{L}\p{M} .'-]{2,100}$/u.test(raw) || !/\p{L}/u.test(raw)) return answer(choose(language,
+      'Please enter a name using 2–100 letters/spaces. Use /cancel to leave checkout.',
+      '2–100 অক্ষরের একটি নাম লিখুন। অর্ডারের খসড়া বাদ দিতে /cancel লিখুন।'));
+    current.customer.name = raw;
+    current.stage = 'phone';
+    return answer(choose(language, 'What is your Bangladesh mobile number? Use 01XXXXXXXXX or +8801XXXXXXXXX.', 'আপনার বাংলাদেশের মোবাইল নম্বর লিখুন: 01XXXXXXXXX অথবা +8801XXXXXXXXX।'));
+  }
+  if (current.stage === 'phone') {
+    let phone = normalizeDigits(raw).replace(/[\s()-]/g, '');
+    if (phone.startsWith('+880')) phone = '0' + phone.slice(4);
+    else if (phone.startsWith('880')) phone = '0' + phone.slice(3);
+    if (!/^01[3-9]\d{8}$/.test(phone)) return answer(choose(language,
+      'Please enter a valid Bangladesh mobile-number format, such as 01XXXXXXXXX. I check the number format; ownership is not verified here.',
+      'বাংলাদেশের সঠিক ফরম্যাটের মোবাইল নম্বর লিখুন: 01XXXXXXXXX। আমি নম্বরের ফরম্যাট যাচাই করি; এখানে নম্বরের মালিকানা যাচাই করা হয় না।'));
+    current.customer.phone = phone;
+    current.stage = 'address';
+    return answer(choose(language, 'Please enter the delivery address, including area and city (10–300 characters).', 'এলাকা ও শহরসহ ডেলিভারির ঠিকানা লিখুন (10–300 অক্ষর)।'));
+  }
+  if (current.stage === 'address') {
+    if (raw.length < 10 || raw.length > 300 || /[\u0000-\u001f\u007f]/u.test(raw) || raw.startsWith('/')) return answer(choose(language,
+      'Please provide a delivery address with area and city, using 10–300 characters.', 'এলাকা ও শহরসহ 10–300 অক্ষরের ডেলিভারির ঠিকানা লিখুন।'));
+    current.customer.address = raw;
+    const product = products.find(item => item.sku === current.cart.sku);
+    if (!product || product.stock < current.cart.quantity) return {
+      reply: choose(language, 'That quantity is no longer available. The draft has been cleared. Please use /catalog or /human.', 'এই পরিমাণ পণ্য এখন আর নেই। খসড়া মুছে দেওয়া হয়েছে। /catalog অথবা /human লিখুন।'),
+      state: freshState(language),
+    };
+    current.cart.unit_price_minor = product.price_minor;
+    current.cart.delivery_fee_minor = tenant.delivery_fee_minor;
+    current.stage = 'confirm';
+    return answer(summary(current, product, language));
+  }
+  if (current.stage === 'confirm') {
+    if (!/^\/confirm$/i.test(command)) return answer(choose(language,
+      'Send /confirm to submit the reviewed request, /cancel to discard it, or /human for help.',
+      'যাচাই করা অনুরোধ জমা দিতে /confirm, বাতিল করতে /cancel অথবা সাহায্যের জন্য /human লিখুন।'));
+    const product = products.find(item => item.sku === current.cart.sku);
+    if (!product || product.stock < current.cart.quantity) return {
+      reply: choose(language, 'That quantity is no longer available. No order request was submitted. Please use /catalog or /human.', 'এই পরিমাণ পণ্য এখন আর নেই। অর্ডারের অনুরোধ জমা হয়নি। /catalog অথবা /human লিখুন।'),
+      state: freshState(language),
+    };
+    if (product.price_minor !== current.cart.unit_price_minor || tenant.delivery_fee_minor !== current.cart.delivery_fee_minor) {
+      current.cart.unit_price_minor = product.price_minor;
+      current.cart.delivery_fee_minor = tenant.delivery_fee_minor;
+      return answer(choose(language, 'The price or delivery fee changed. Review the updated amount and confirm again.\n', 'মূল্য অথবা ডেলিভারি খরচ বদলেছে। নতুন মোট যাচাই করে আবার নিশ্চিত করুন।\n') + summary(current, product, language));
+    }
+    return {
+      reply: choose(language,
+        'Your order request has been submitted. Seller confirmation is pending. Stock is not reserved, and no payment has been taken. Use /orders to check its status.',
+        'আপনার অর্ডারের অনুরোধ জমা হয়েছে। বিক্রেতার অনুমোদন বাকি আছে। পণ্য সংরক্ষিত হয়নি এবং কোনো পেমেন্ট নেওয়া হয়নি। অবস্থা জানতে /orders লিখুন।'),
+      state: freshState(language),
+      action: { type: 'create_order', sku: current.cart.sku, quantity: current.cart.quantity,
+        customer: { ...current.customer }, unit_price_minor: product.price_minor, delivery_fee_minor: tenant.delivery_fee_minor },
+    };
+  }
+
+  if (raw.startsWith('/')) return answer(choose(language, 'That command is not available here. Use /help for commands.', 'এই কমান্ডটি এখানে নেই। কমান্ড দেখতে /help লিখুন।'));
+  if (GREETING.test(raw)) return answer(
+    choose(language, `Hello! Welcome to ${tenant.name}.\n`, `${tenant.name}-এ স্বাগতম!\n`) + help(language)
+  );
+  if (ACKNOWLEDGEMENT.test(raw)) return answer(choose(language,
+    'You’re welcome! Ask about any product, send /catalog to see everything, or /human to reach the seller.',
+    'আপনাকেও ধন্যবাদ! যেকোনো পণ্য সম্পর্কে জিজ্ঞেস করুন, সব পণ্য দেখতে /catalog অথবা বিক্রেতার সাথে কথা বলতে /human লিখুন।'));
+  if (isDeliveryQuestion(raw)) return answer(choose(language,
+    `This shop’s delivery fee is ${amount(tenant.delivery_fee_minor)} per request. It is included in the review before confirmation. Payment is cash on delivery.`,
+    `এই দোকানে প্রতি অনুরোধের ডেলিভারি খরচ ${amount(tenant.delivery_fee_minor)}। নিশ্চিত করার আগে মোট হিসাবে এটি দেখানো হবে। পেমেন্ট ক্যাশ অন ডেলিভারি।`));
+  if (COD_QUESTION.test(raw)) return answer(choose(language,
+    'This shop accepts cash-on-delivery order requests only. I do not collect payment or card details.',
+    'এই দোকান শুধু ক্যাশ অন ডেলিভারি অর্ডারের অনুরোধ নেয়। আমি পেমেন্ট বা কার্ডের তথ্য নিই না।'));
+
+  const handoffNotice = choose(language,
+    'I have passed the conversation to the seller and paused automated replies.',
+    'কথোপকথনটি বিক্রেতার কাছে দেওয়া হয়েছে এবং স্বয়ংক্রিয় উত্তর বন্ধ আছে।');
+  const buyHint = choose(language,
+    'Choose one explicitly with /buy SKU quantity. I cannot offer an unlisted price or variant.',
+    'নির্দিষ্ট পণ্য বাছতে /buy SKU quantity লিখুন। তালিকার বাইরের মূল্য বা ভ্যারিয়েন্ট দেওয়া যাবে না।');
+
+  // Claude-written answer (already checked for prices/digits). Exact product lines always come from the database.
+  if (intent && typeof intent.answer === 'string' && typeof intent.handoff === 'boolean') {
+    if (intent.handoff) {
+      current.stage = 'human';
+      return answer(`${intent.answer ? `${intent.answer}\n` : ''}${handoffNotice}`);
+    }
+    const order = Array.isArray(intent.skus) ? intent.skus : [];
+    const picked = order.map(sku => products.find(product => product.sku === sku)).filter(Boolean).slice(0, 5);
+    current.unknown_count = 0;
+    return answer(picked.length ? `${intent.answer}\n${listItems(picked, language)}\n${buyHint}` : intent.answer);
+  }
+
+  const local = lexicalMatches(raw, products);
+  const allowedIntent = new Set(Array.isArray(intent?.skus) ? intent.skus.filter(sku => typeof sku === 'string') : []);
+  const suggested = products.filter(product => allowedIntent.has(product.sku) && attributeCompatible(raw, product)).slice(0, 5);
+  const matches = local.length ? local : suggested;
+  if (matches.length) {
+    current.unknown_count = 0;
+    return answer(choose(language,
+      'These catalogue items may match. Check the exact colour and size before choosing:\n',
+      'ক্যাটালগের এই পণ্যগুলো মিলতে পারে। বাছার আগে সঠিক রং ও মাপ যাচাই করুন:\n') +
+      listItems(matches, language) + '\n' + buyHint);
+  }
+
+  const requestedAttribute = [...COLOURS, ...SIZES].some(group => group.some(word => new Set(words(raw)).has(word)));
+  if (requestedAttribute && products.length) return answer(choose(language,
+    'I could not verify that requested colour/size combination. These are available catalogue alternatives; none is an exact-match promise:\n',
+    'আপনার চাওয়া রং ও মাপের সমন্বয়টি যাচাই করা যায়নি। নিচে ক্যাটালগের বিকল্পগুলো আছে; এগুলোকে হুবহু মিল বলা হচ্ছে না:\n') + listItems(products.slice(0, 5), language));
+
+  // One unknown message gets a hint; a second one in a row goes to the seller.
+  current.unknown_count = (Number.isSafeInteger(current.unknown_count) ? current.unknown_count : 0) + 1;
+  if (current.unknown_count < 2) return answer(choose(language,
+    'Sorry, I could not find that in this shop’s catalogue. Try a product name (for example “black t-shirt”), send /catalog to see everything, or /human to ask the seller.',
+    'দুঃখিত, দোকানের ক্যাটালগে এটি খুঁজে পাইনি। পণ্যের নাম লিখে খুঁজুন (যেমন “কালো টি-শার্ট”), সব পণ্য দেখতে /catalog অথবা বিক্রেতাকে জিজ্ঞেস করতে /human লিখুন।'));
+  current.stage = 'human';
+  return answer(choose(language,
+    'I cannot answer that reliably from the shop’s catalogue. ',
+    'দোকানের ক্যাটালগ থেকে এই প্রশ্নের নির্ভরযোগ্য উত্তর পাওয়া যাচ্ছে না। ') + handoffNotice);
+}

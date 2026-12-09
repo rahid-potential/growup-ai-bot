@@ -1,0 +1,8 @@
+.env
+.local-credentials.json
+data/
+node_modules/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+coverage/

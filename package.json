@@ -1,0 +1,22 @@
+{
+  "name": "growup-ai-bot-prototype",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local, channel-independent social-commerce bot prototype for GrowUp AI",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "start": "node --env-file=.env src/server.mjs",
+    "chat": "node scripts/chat.mjs",
+    "seller": "node scripts/seller.mjs",
+    "test": "node --test test/*.test.mjs",
+    "demo": "node scripts/demo.mjs",
+    "portal": "node --env-file=.env web/server.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.18.0"
+  }
+}

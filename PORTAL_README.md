@@ -1,0 +1,66 @@
+# GrowUp AI V1 — local full-stack MVP
+
+Requires Node.js 22.16 or newer (Node 24 recommended). From the project folder:
+
+```bash
+npm install        # once: installs the Anthropic SDK (the only dependency)
+npm run setup      # once: creates .env, a private database and a demo shop
+npm run portal     # then open http://127.0.0.1:3100
+```
+
+The first portal launch writes random seller and administrator passwords to `data/portal-login.txt`. Do not share that file. If setup was already run but the login file or `.local-credentials.json` is missing, the portal creates a fresh demo shop and new logins instead of failing. `npm test` runs the 54 automated tests.
+
+Opening the portal shows the public landing page (English/বাংলা switch, features, pricing, FAQ). "Sign in" and "Start free" lead to the account forms.
+
+## Product pictures
+Products → **Edit** → **Product picture**: upload one JPG, PNG or WebP image (max 1 MB) per product, or remove it. The file's real content is checked, so renamed files and SVGs are rejected. Pictures are stored in the local database and appear as thumbnails in the product list and as picture cards under bot replies in the Bot playground. Sending pictures to Messenger needs a public HTTPS image URL and is future work; Messenger replies stay text-only.
+
+Customers never see stock counts. Replies show the price, plus "Out of stock" when an item has none. If a customer asks for more than is available, the bot asks for a smaller quantity without revealing the number. Sellers still see exact stock in the portal.
+
+## Plans and payments
+| Plan | Price | AI replies / month |
+|---|---|---|
+| Free | ৳0 | 100 |
+| Basic | ৳499 / 30 days | 1,500 |
+| Pro | ৳1,499 / 30 days | 6,000 |
+
+Catalogue (rule-based) replies are unlimited on every plan. Plans are defined in `src/plans.mjs`.
+
+**Seller upgrade flow (manual bKash/Nagad):** Subscription page → choose a plan → send the amount to the merchant number shown → enter the number paid from and the TrxID → status "pending" until the admin verifies it. Renewing the current plan adds 30 days to its end date. When a paid plan expires the shop falls back to Free; the bot keeps working. When the monthly AI allowance is used up, customers get catalogue replies and the dashboard suggests upgrading.
+
+Set the merchant numbers shown to sellers in `.env`:
+```dotenv
+PAYMENT_BKASH_NUMBER=01XXXXXXXXX
+PAYMENT_NAGAD_NUMBER=01XXXXXXXXX
+```
+
+## Admin console
+Sign in with the admin account from `data/portal-login.txt`.
+- **Overview:** seller count, active paid plans, pending payments, revenue this month, plan mix.
+- **Payments:** pending / approved / rejected tabs. Check each TrxID in your bKash/Nagad merchant app, then Approve (the plan starts immediately) or Reject with a reason the seller sees.
+- **Sellers → Manage:** set any plan for 1–366 days; suspend with a reason (the seller is signed out, cannot sign in, their API calls and bot replies stop) or reactivate; rotate the seller's API token (the seller never sees it; the portal stores the new one encrypted); reset the seller's password (the new password is shown once).
+
+Every admin action is recorded in the core audit log. Automatic payment gateways (SSLCommerz, bKash PGW) need a registered merchant account and are future work.
+
+## Turning on the AI chatbot (Claude)
+Without a key the bot still works using catalogue rules. To let Claude write replies:
+
+1. Get an API key at https://console.anthropic.com (API keys page).
+2. Edit `.env` yourself (never paste the key into chat or commit it):
+   ```dotenv
+   AI_ENABLED=true
+   ANTHROPIC_API_KEY=your_key
+   ANTHROPIC_MODEL=claude-haiku-5-5
+   ```
+3. Restart `npm run portal`. The AI settings page shows "Enabled" and the model name.
+
+Claude only answers free-text product questions while a customer is browsing. Greetings, commands, delivery/COD questions and the whole checkout never reach it. It replies in the customer's language (English, Bangla or Banglish) and may only pick SKUs from this seller's catalogue. It is told never to write prices or numbers, and any answer containing a digit, currency word or link is discarded. Exact prices and availability are always appended from the database. Phone numbers, emails and address phrases are filtered out before anything is sent. If the API fails, refuses or is slow, the rule-based reply is used and a one-line reason is printed in the terminal.
+
+## CSV product import
+Products → **Import CSV**. Columns: `sku,name,variant,price,stock,keywords`. Price is in BDT (`650` or `650.50`); keywords are separated by `;`. Up to 200 rows, 250 KB. Any bad row cancels the whole import and the portal lists each bad row with its line number. Existing SKUs are updated. Example: `docs/sample-products.csv`.
+
+## Walkthrough
+Sign in as seller, open Products, import `docs/sample-products.csv` or add/edit a variant, open Bot playground, start an English or Bangla conversation, ask a question such as `kalo tshirt ache?`, enter `/catalog`, `/buy TSHIRT-BLK-M 1`, then fictional name, phone, address and `/confirm`. Open Orders and accept the request. Inventory is updated transactionally. Use `/human` in a conversation to test seller replies and resume in Live inbox. Register a separate seller to test isolation. Sign out and use admin credentials to view the account directory.
+
+## Boundaries
+This is a local, functional MVP, not a production SaaS. It uses vanilla JS/CSS, Node HTTP and SQLite, not the Next.js/PostgreSQL stack named in the proposal (planned for production). It has no automated Facebook OAuth, multi-page live routing, automatic payment-gateway billing, Messenger image attachments, email verification, MFA, or production monitoring. The Messenger adapter supports one manually configured test Page; the portal does not expose the webhook publicly. For signed webhook tests or a controlled Meta setup, use `npm start` separately (do not run both processes against the same DB simultaneously), and follow docs/MESSENGER.md. Human replies from the portal are local only. Dashboard metrics are derived from the bounded API lists, not complete historical analytics. No production security guarantee. Use fictional data. Local HTTP only; do not expose this portal to the internet. Before commercial launch implement HTTPS, production identity, CSRF/session lifecycle review, managed secrets, distributed workers, PostgreSQL tenant policies, backups, OAuth, Meta approval, privacy/deletion workflows, and independent security/load testing.

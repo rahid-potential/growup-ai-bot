@@ -1,0 +1,570 @@
+/* GrowUp AI portal front-end: public landing page, sign-in, seller workspace, admin console.
+   No inline styles or handlers (the CSP forbids them); every dynamic value goes through e(). */
+const root = document.querySelector('#app');
+let user = null, page = 'Overview', products = [], orders = [], conversations = [], sim = null, chat = [], health = {};
+let subscription = null, plansCache = null, pendingPlan = null, adminTab = 'pending', adminSelected = null;
+
+// ---------- helpers ----------
+const e = x => String(x ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = n => '৳' + (Number(n || 0) / 100).toLocaleString('en-BD');
+const short = x => e(String(x).slice(0, 8));
+const status = x => `<span class="pill pill-${e(String(x).replace(/[^a-z_]/g, ''))}">${e(String(x).replaceAll('_', ' '))}</span>`;
+const date = ms => ms ? new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+const daysLeft = ms => Math.max(0, Math.ceil((ms - Date.now()) / 86400000));
+const $ = selector => root.querySelector(selector);
+const $$ = selector => root.querySelectorAll(selector);
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const json = await response.json().catch(() => ({}));
+  if (!response.ok) throw Object.assign(new Error(json.error || 'Request failed'), { status: response.status, data: json });
+  return json;
+}
+function toast(text) {
+  const node = document.querySelector('#toast');
+  node.textContent = text; node.classList.add('show');
+  clearTimeout(window.toastTimer); window.toastTimer = setTimeout(() => node.classList.remove('show'), 4000);
+}
+const store = {
+  get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem(key, value); } catch { /* private mode: ignore */ } },
+};
+
+// ---------- public landing page (English / Bangla) ----------
+let lang = store.get('growup-lang') === 'bn' ? 'bn' : 'en';
+const T = {
+  en: {
+    features: 'Features', how: 'How it works', pricing: 'Pricing', faq: 'FAQ', signIn: 'Sign in', startFree: 'Start free', switchLang: 'বাংলা',
+    eyebrow: 'For Facebook & Messenger sellers in Bangladesh',
+    heroTitle: 'Answer every customer in seconds, even at 2 AM.',
+    heroText: 'GrowUp AI replies to price, stock and product questions in Bangla, English and Banglish using your own catalogue, collects cash-on-delivery orders, and hands tricky chats to you.',
+    heroCta: 'Start free, no card needed', heroSecondary: 'See pricing',
+    trust: ['Never invents prices', 'Bangla · English · Banglish', 'You approve every order'],
+    demoCustomer: 'kalo tshirt M size ache? dam koto?',
+    demoBot: 'Ji, amader kalo cotton T-shirt M size ache!\nTSHIRT-BLK-M | Black / M | ৳650\nOrder korte likhun: /buy TSHIRT-BLK-M 1',
+    featuresTitle: 'Everything a small online shop needs',
+    featureList: [
+      ['▦', 'Your catalogue, your facts', 'Add products one by one or import a CSV. Prices and stock always come from your list.'],
+      ['✦', 'AI replies in your customers’ language', 'Claude answers product questions in Bangla, English or Banglish, and only about items you sell.'],
+      ['▤', 'Orders in one dashboard', 'The bot collects name, phone and address for COD orders. You accept or reject with one click.'],
+      ['◉', 'Human handoff', 'When the bot is unsure, it pauses and passes the chat to you. Nothing embarrassing is sent.'],
+    ],
+    howTitle: 'Live in three steps',
+    steps: [['Create your free account', 'Takes under a minute. No card needed.'], ['Add your products', 'Type them in or import a CSV file.'], ['Connect & test', 'Try the bot in the playground, then connect your Messenger page.']],
+    pricingTitle: 'Simple monthly pricing', pricingText: 'Catalogue replies are always unlimited. Plans differ in AI-written replies. Pay with bKash or Nagad.',
+    perMonth: '/month', free: 'Free', choose: 'Choose', getStarted: 'Get started',
+    faqTitle: 'Questions sellers ask',
+    faqs: [
+      ['Do I need technical skills?', 'No. If you can use Facebook, you can set up GrowUp AI. Add products, then test the bot in the playground.'],
+      ['Can the bot give a wrong price?', 'No. The AI is not allowed to write prices; the exact price and stock are always added from your product list.'],
+      ['How do I pay for a plan?', 'Send the plan amount by bKash or Nagad, then enter your transaction ID (TrxID) on the Subscription page. Your plan starts once it is verified.'],
+      ['What happens when my plan ends?', 'Your shop moves to the Free plan. The bot keeps answering from your catalogue; it never goes offline.'],
+      ['Is my customers’ data safe?', 'Customer details and messages are stored encrypted, and phone numbers or addresses are never sent to the AI.'],
+    ],
+    footer: 'GrowUp AI · University MVP (CSE 3292) · Use fictional data while testing.',
+  },
+  bn: {
+    features: 'ফিচার', how: 'যেভাবে কাজ করে', pricing: 'মূল্য', faq: 'প্রশ্নোত্তর', signIn: 'সাইন ইন', startFree: 'ফ্রি শুরু করুন', switchLang: 'English',
+    eyebrow: 'বাংলাদেশের ফেসবুক ও মেসেঞ্জার বিক্রেতাদের জন্য',
+    heroTitle: 'রাত ২টাতেও প্রতিটি কাস্টমারকে কয়েক সেকেন্ডে উত্তর দিন।',
+    heroText: 'GrowUp AI আপনার নিজের পণ্য তালিকা থেকে বাংলা, ইংরেজি ও বাংলিশে দাম, স্টক ও পণ্যের প্রশ্নের উত্তর দেয়, ক্যাশ অন ডেলিভারি অর্ডার নেয় এবং কঠিন প্রশ্ন আপনার কাছে পাঠায়।',
+    heroCta: 'ফ্রি শুরু করুন, কার্ড লাগবে না', heroSecondary: 'মূল্য দেখুন',
+    trust: ['কখনো ভুল দাম বলে না', 'বাংলা · ইংরেজি · বাংলিশ', 'প্রতিটি অর্ডার আপনি অনুমোদন করেন'],
+    demoCustomer: 'কালো টি-শার্ট M সাইজ আছে? দাম কত?',
+    demoBot: 'জি, আমাদের কালো কটন টি-শার্ট M সাইজ আছে!\nTSHIRT-BLK-M | Black / M | ৳650\nঅর্ডার করতে লিখুন: /buy TSHIRT-BLK-M 1',
+    featuresTitle: 'ছোট অনলাইন দোকানের যা যা দরকার',
+    featureList: [
+      ['▦', 'আপনার পণ্য, আপনার তথ্য', 'একটি একটি করে পণ্য যোগ করুন অথবা CSV ফাইল ইমপোর্ট করুন। দাম ও স্টক সবসময় আপনার তালিকা থেকে আসে।'],
+      ['✦', 'কাস্টমারের ভাষায় AI উত্তর', 'Claude বাংলা, ইংরেজি বা বাংলিশে শুধু আপনার বিক্রি করা পণ্য নিয়ে উত্তর দেয়।'],
+      ['▤', 'এক ড্যাশবোর্ডে সব অর্ডার', 'বট COD অর্ডারের জন্য নাম, ফোন ও ঠিকানা নেয়। আপনি এক ক্লিকে গ্রহণ বা বাতিল করেন।'],
+      ['◉', 'মানুষের কাছে হস্তান্তর', 'বট নিশ্চিত না হলে থেমে যায় এবং কথোপকথন আপনার কাছে পাঠায়।'],
+    ],
+    howTitle: 'তিন ধাপে চালু করুন',
+    steps: [['ফ্রি অ্যাকাউন্ট খুলুন', 'এক মিনিটের কম সময় লাগে। কার্ড লাগবে না।'], ['পণ্য যোগ করুন', 'নিজে লিখুন অথবা CSV ফাইল ইমপোর্ট করুন।'], ['যুক্ত করুন ও পরীক্ষা করুন', 'প্লেগ্রাউন্ডে বট পরীক্ষা করুন, তারপর মেসেঞ্জার পেজ যুক্ত করুন।']],
+    pricingTitle: 'সহজ মাসিক মূল্য', pricingText: 'ক্যাটালগ থেকে উত্তর সবসময় সীমাহীন। প্ল্যানভেদে AI উত্তরের সংখ্যা আলাদা। বিকাশ বা নগদে পেমেন্ট করুন।',
+    perMonth: '/মাস', free: 'ফ্রি', choose: 'বেছে নিন', getStarted: 'শুরু করুন',
+    faqTitle: 'বিক্রেতাদের সাধারণ প্রশ্ন',
+    faqs: [
+      ['টেকনিক্যাল জ্ঞান লাগবে?', 'না। ফেসবুক চালাতে পারলেই GrowUp AI সেটআপ করতে পারবেন। পণ্য যোগ করে প্লেগ্রাউন্ডে বট পরীক্ষা করুন।'],
+      ['বট কি ভুল দাম বলতে পারে?', 'না। AI-কে দাম লিখতে দেওয়া হয় না; সঠিক দাম ও স্টক সবসময় আপনার পণ্য তালিকা থেকে যোগ হয়।'],
+      ['প্ল্যানের পেমেন্ট কীভাবে করব?', 'বিকাশ বা নগদে প্ল্যানের টাকা পাঠান, তারপর সাবস্ক্রিপশন পেজে ট্রানজেকশন আইডি (TrxID) দিন। যাচাইয়ের পর প্ল্যান চালু হবে।'],
+      ['প্ল্যান শেষ হলে কী হবে?', 'আপনার দোকান ফ্রি প্ল্যানে চলে যাবে। বট ক্যাটালগ থেকে উত্তর দিতেই থাকবে; বন্ধ হবে না।'],
+      ['কাস্টমারের তথ্য কি নিরাপদ?', 'কাস্টমারের তথ্য ও বার্তা এনক্রিপ্ট করে রাখা হয়, আর ফোন নম্বর বা ঠিকানা কখনো AI-তে পাঠানো হয় না।'],
+    ],
+    footer: 'GrowUp AI · ইউনিভার্সিটি MVP (CSE 3292) · পরীক্ষার সময় কাল্পনিক তথ্য ব্যবহার করুন।',
+  },
+};
+
+function planCards(plans, t, buttonFor) {
+  return plans.map(plan => `<div class="plan ${plan.id === 'basic' ? 'featured' : ''}">
+      ${plan.id === 'basic' ? '<span class="badge">Most popular</span>' : ''}
+      <h3>${e(plan.name)}</h3>
+      <div class="price">${plan.price_minor ? `${money(plan.price_minor)}<small>${e(t.perMonth)}</small>` : e(t.free)}</div>
+      <ul>${plan.features.map(feature => `<li>${e(feature)}</li>`).join('')}</ul>
+      ${buttonFor(plan)}
+    </div>`).join('');
+}
+
+async function landing() {
+  const t = T[lang];
+  document.documentElement.lang = lang;
+  root.innerHTML = `<div class="landing">
+    <nav class="topnav">
+      <div class="brand">GrowUp<b> AI</b></div>
+      <div class="navlinks"><a href="#features">${e(t.features)}</a><a href="#how">${e(t.how)}</a><a href="#pricing">${e(t.pricing)}</a><a href="#faq">${e(t.faq)}</a></div>
+      <div class="navactions"><button class="ghost" id="langswitch" lang="${lang === 'en' ? 'bn' : 'en'}">${e(t.switchLang)}</button><button class="secondary" data-auth="login">${e(t.signIn)}</button><button data-auth="register">${e(t.startFree)}</button></div>
+    </nav>
+    <section class="herosection">
+      <div class="herocopy">
+        <p class="eyebrow">${e(t.eyebrow)}</p>
+        <h1>${e(t.heroTitle)}</h1>
+        <p class="lead">${e(t.heroText)}</p>
+        <div class="ctarow"><button class="big" data-auth="register">${e(t.heroCta)}</button><a class="textlink" href="#pricing">${e(t.heroSecondary)} →</a></div>
+        <ul class="trust">${t.trust.map(item => `<li>✓ ${e(item)}</li>`).join('')}</ul>
+      </div>
+      <div class="phone" aria-label="Example conversation">
+        <div class="phonehead">Messenger · GrowUp Demo Shop</div>
+        <div class="bubble customer">${e(t.demoCustomer)}</div>
+        <div class="bubble">${e(t.demoBot)}</div>
+      </div>
+    </section>
+    <section id="features" class="section"><h2>${e(t.featuresTitle)}</h2>
+      <div class="featuregrid">${t.featureList.map(([icon, title, text]) => `<div class="feature"><span class="icon" aria-hidden="true">${icon}</span><h3>${e(title)}</h3><p>${e(text)}</p></div>`).join('')}</div>
+    </section>
+    <section id="how" class="section alt"><h2>${e(t.howTitle)}</h2>
+      <ol class="steps">${t.steps.map(([title, text], i) => `<li><span class="stepnum">${i + 1}</span><h3>${e(title)}</h3><p>${e(text)}</p></li>`).join('')}</ol>
+    </section>
+    <section id="pricing" class="section"><h2>${e(t.pricingTitle)}</h2><p class="muted center">${e(t.pricingText)}</p><div class="plangrid" id="plangrid"><div class="empty">…</div></div></section>
+    <section id="faq" class="section alt"><h2>${e(t.faqTitle)}</h2>
+      <div class="faqlist">${t.faqs.map(([q, a]) => `<details><summary>${e(q)}</summary><p>${e(a)}</p></details>`).join('')}</div>
+    </section>
+    <section class="section final"><h2>${e(t.heroTitle)}</h2><button class="big" data-auth="register">${e(t.heroCta)}</button></section>
+    <footer class="footer">${e(t.footer)}</footer>
+  </div>`;
+  $('#langswitch').onclick = () => { lang = lang === 'en' ? 'bn' : 'en'; store.set('growup-lang', lang); landing(); };
+  $$('[data-auth]').forEach(button => { button.onclick = () => auth(button.dataset.auth === 'register'); });
+  try {
+    plansCache = plansCache || (await api('/public/plans')).plans;
+    if (!$('#plangrid')) return; // the visitor already left the landing page
+    $('#plangrid').innerHTML = planCards(plansCache, t, plan =>
+      `<button class="${plan.id === 'basic' ? '' : 'secondary'}" data-plan="${e(plan.id)}">${e(plan.price_minor ? `${t.choose} ${plan.name}` : t.getStarted)}</button>`);
+    $$('[data-plan]').forEach(button => { button.onclick = () => { pendingPlan = button.dataset.plan === 'free' ? null : button.dataset.plan; auth(true); }; });
+  } catch { if ($('#plangrid')) $('#plangrid').innerHTML = '<div class="empty">Pricing is unavailable right now.</div>'; }
+}
+
+// ---------- sign in / sign up ----------
+function auth(register = false) {
+  document.documentElement.lang = 'en';
+  root.innerHTML = `<div class="auth">
+    <section class="pitch"><div class="brand">GrowUp<b> AI</b></div><h1>Turn conversations into customers.</h1>
+      <p>Your always-on commerce assistant for Facebook businesses.</p>
+      <ol class="pitchsteps"><li>Add your catalogue</li><li>Test the bot in the playground</li><li>Connect your Messenger page</li></ol></section>
+    <section class="authform">
+      <button class="ghost back" id="home">← Back to home</button>
+      <h1>${register ? 'Create your free account' : 'Welcome back'}</h1>
+      <p class="muted">${register ? (pendingPlan ? `You chose the ${e(pendingPlan)} plan. You can pay for it right after signing up.` : 'Start on the Free plan. Upgrade any time.') : 'Sign in to your business workspace.'}</p>
+      <div id="formerror" class="formerror" role="alert" aria-live="assertive"></div>
+      <form id="login" novalidate>
+        ${register ? '<label for="name">Business or Facebook page name</label><input id="name" name="name" required maxlength="100" autocomplete="organization">' : ''}
+        <label for="email">Email address</label><input id="email" type="email" name="email" required autocomplete="email">
+        <label for="password">Password</label><input id="password" type="password" name="password" minlength="12" maxlength="128" required autocomplete="${register ? 'new-password' : 'current-password'}" aria-describedby="pwhint">
+        <div class="pwrow"><small id="pwhint">At least 12 characters.</small><label class="inline"><input type="checkbox" id="showpw"> Show password</label></div>
+        <button id="submit">${register ? 'Create account' : 'Sign in'}</button>
+      </form>
+      <p class="muted center">${register ? 'Already have an account?' : 'New seller?'} <button class="link" id="switch">${register ? 'Sign in' : 'Create a free account'}</button></p>
+      ${register ? '' : '<p class="muted center small">Forgot your password? Ask the platform admin to reset it.</p>'}
+    </section></div>`;
+  $('#home').onclick = landing;
+  $('#switch').onclick = () => auth(!register);
+  $('#showpw').onchange = ev => { $('#password').type = ev.target.checked ? 'text' : 'password'; };
+  $('#login').onsubmit = async ev => {
+    ev.preventDefault();
+    const data = Object.fromEntries(new FormData(ev.target));
+    const error = $('#formerror');
+    error.textContent = '';
+    if (register && !String(data.name || '').trim()) { error.textContent = 'Enter your business name.'; return; }
+    if (!/^\S+@\S+\.\S+$/.test(data.email)) { error.textContent = 'Enter a valid email address.'; return; }
+    if (String(data.password).length < 12) { error.textContent = 'Password must be at least 12 characters.'; return; }
+    $('#submit').disabled = true;
+    try {
+      user = await api('/auth/' + (register ? 'register' : 'login'), data);
+      page = user.role === 'admin' ? 'Overview' : (register && pendingPlan ? 'Subscription' : 'Overview');
+      await load();
+    } catch (err) {
+      error.textContent = err.message;
+      $('#submit').disabled = false;
+    }
+  };
+  $(register ? '#name' : '#email').focus();
+}
+
+// ---------- seller workspace ----------
+const sellerNav = ['Overview', 'Products', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Channels', 'AI settings', 'Subscription', 'Settings'];
+const adminNav = ['Overview', 'Sellers', 'Payments', 'Settings'];
+const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳' };
+
+function shell(content) {
+  const sub = subscription?.subscription;
+  const planLine = user.role === 'seller' && sub
+    ? `<div class="planmini"><strong>${e(sub.effective_plan.toUpperCase())} plan</strong><br><small>AI replies ${sub.ai_used}/${sub.ai_limit}</small><progress max="${sub.ai_limit}" value="${sub.ai_used}"></progress></div>`
+    : '<div class="planmini"><small>LOCAL WORKSPACE · V1 MVP</small></div>';
+  root.innerHTML = `<div class="shell"><aside><div class="brand">GrowUp<b> AI</b></div>
+    ${(user.role === 'admin' ? adminNav : sellerNav).map(name => `<button class="nav ${name === page ? 'active' : ''}" data-nav="${e(name)}" ${name === page ? 'aria-current="page"' : ''}><span aria-hidden="true">${icons[name]}</span> ${e(name)}</button>`).join('')}
+    <div class="sidebottom">${planLine}</div></aside>
+    <main><header><strong>${e(user.name)} / ${e(page)}</strong><div class="row"><span class="pill">${e(user.role)}</span><button class="secondary" id="logout">Sign out</button></div></header>
+    <section class="content">${content}</section></main></div>`;
+  $$('[data-nav]').forEach(button => { button.onclick = () => { page = button.dataset.nav; render(); }; });
+  $('#logout').onclick = async () => {
+    await api('/auth/logout', {}).catch(() => {});
+    user = null; sim = null; chat = []; subscription = null; landing();
+  };
+}
+const heading = (title, text) => `<h1>${title}</h1><p class="muted">${text}</p>`;
+const table = (heads, rows) => `<div class="tablewrap"><table><thead><tr>${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>${rows.length ? '' : '<div class="empty">Nothing here yet.</div>'}</div>`;
+const metric = (label, value) => `<div class="card"><small>${label}</small><div class="metric">${value}</div></div>`;
+
+async function load() {
+  if (user.role === 'admin') { render(); return; }
+  try {
+    const [p, o, c, h, s] = await Promise.all([api('/api/products'), api('/api/orders'), api('/api/conversations'), api('/portal/health'), api('/portal/subscription')]);
+    products = p.products; orders = o.orders; conversations = c.conversations; health = h; subscription = s;
+    render();
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) { user = null; auth(false); setTimeout(() => { const node = document.querySelector('#formerror'); if (node) node.textContent = err.message; }); return; }
+    toast(err.message);
+  }
+}
+
+function render() {
+  if (user.role === 'admin') { adminRender(); return; }
+  const confirmed = orders.filter(o => o.status === 'confirmed');
+  const pending = orders.filter(o => o.status === 'pending_seller_confirmation');
+  if (page === 'Overview') {
+    const sub = subscription.subscription;
+    const quotaWarning = sub.ai_remaining === 0
+      ? `<div class="notice warn">You have used all ${sub.ai_limit} AI replies this month. Customers still get catalogue replies. <button class="link" data-goto="Subscription">Upgrade your plan</button></div>` : '';
+    shell(heading('Business overview', 'Your shop at a glance. Refresh the page for the latest numbers.') + quotaWarning +
+      `<div class="hero"><h2>Welcome, ${e(user.name)}</h2><p>Your assistant is ready. Start a test conversation and watch orders appear here.</p><button id="start" class="secondary">Open bot playground →</button></div>
+      <div class="grid">${metric('Confirmed order value', money(confirmed.reduce((sum, o) => sum + o.total_minor, 0)))}${metric('Pending orders', pending.length)}${metric('Conversations', conversations.length)}${metric('Product variants', products.length)}</div>
+      <div class="two"><div class="card"><h2>Order distribution</h2>${['pending_seller_confirmation', 'confirmed', 'rejected'].map(s => { const n = orders.filter(o => o.status === s).length; return `<p>${e(s.replaceAll('_', ' '))} · ${n}</p><progress max="${Math.max(1, orders.length)}" value="${n}"></progress>`; }).join('')}</div>
+      <div class="card"><h2>Inventory health</h2>${products.map(p => `<p>${e(p.name)} · ${e(p.variant)} <strong>${p.stock}</strong></p><progress max="${Math.max(1, ...products.map(x => x.stock))}" value="${p.stock}"></progress>`).join('') || 'Add your first product.'}</div></div>`);
+    $('#start').onclick = () => { page = 'Bot playground'; render(); };
+    $$('[data-goto]').forEach(b => { b.onclick = () => { page = b.dataset.goto; render(); }; });
+    return;
+  }
+  if (page === 'Products') {
+    shell(heading('Product catalogue', 'The facts your bot uses to answer customers.') +
+      `<div class="card"><div class="row"><h2>Inventory</h2><input class="search" id="search" placeholder="Search products" aria-label="Search products">
+      <div class="row"><button class="secondary" id="importcsv">Import CSV</button><input type="file" id="csvfile" accept=".csv,text/csv" hidden><button id="add">+ Add product</button></div></div>
+      <p class="muted">CSV columns: sku,name,variant,price,stock,keywords (price in BDT, keywords separated by ;). See docs/sample-products.csv.</p>
+      <div id="csvresult"></div><div id="rows"></div></div><div id="editor"></div>`);
+    const rows = () => {
+      const q = $('#search').value.toLowerCase();
+      $('#rows').innerHTML = table(['', 'Product', 'SKU', 'Variant', 'Price', 'Stock', ''], products.filter(p => JSON.stringify(p).toLowerCase().includes(q)).map(p =>
+        `<tr><td>${thumb(p)}</td><td><strong>${e(p.name)}</strong></td><td>${e(p.sku)}</td><td>${e(p.variant)}</td><td>${money(p.price_minor)}</td><td>${p.stock}</td><td><button class="secondary" data-edit="${e(p.sku)}">Edit</button></td></tr>`));
+      $$('[data-edit]').forEach(b => { b.onclick = () => edit(products.find(p => p.sku === b.dataset.edit)); });
+    };
+    $('#search').oninput = rows;
+    $('#add').onclick = () => edit({});
+    $('#importcsv').onclick = () => $('#csvfile').click();
+    $('#csvfile').onchange = ev => importCsv(ev.target);
+    rows();
+    return;
+  }
+  if (page === 'Orders') {
+    shell(heading('Orders', 'Review requests before committing stock.') + `<div class="card">${table(['Reference', 'Customer', 'Product', 'Total', 'Status', 'Actions'], orders.map(o =>
+      `<tr><td>${short(o.id)}</td><td>${e(o.customer?.name)}<br><small>${e(o.customer?.phone)} · ${e(o.customer?.address)}</small></td><td>${e(o.product_name)} × ${o.quantity}<br><small>${e(o.product_variant)}</small></td><td>${money(o.total_minor)}</td><td>${status(o.status)}</td>
+      <td class="actions">${o.status === 'pending_seller_confirmation' ? `<button data-order="${e(o.id)}/confirm">Accept</button><button class="danger" data-order="${e(o.id)}/reject">Reject</button>` : ''}</td></tr>`))}</div>`);
+    $$('[data-order]').forEach(b => { b.onclick = async () => {
+      if (!confirm('Apply this order decision?')) return;
+      try { await api('/api/orders/' + b.dataset.order, {}); await load(); toast('Order updated'); } catch (err) { toast(err.message); }
+    }; });
+    return;
+  }
+  if (page === 'Customers') {
+    shell(heading('Customers', 'Customer details from submitted orders.') + `<div class="card">${table(['Name', 'Phone', 'Address', 'Order'], orders.map(o => `<tr><td>${e(o.customer?.name)}</td><td>${e(o.customer?.phone)}</td><td>${e(o.customer?.address)}</td><td>${short(o.id)}</td></tr>`))}</div>`);
+    return;
+  }
+  if (page === 'Bot playground') {
+    const scenarios = ['hello', 'kalo tshirt ache?', '/catalog', ...products.slice(0, 3).map(p => '/buy ' + p.sku + ' 1'), '/confirm', '/orders', '/human', '/cancel'];
+    shell(heading('Bot playground', 'Test a real conversation without connecting Facebook.') +
+      `<div class="two"><div class="card"><div class="row"><h2>Customer simulator</h2><select id="language" class="search" aria-label="Conversation language"><option value="en">English</option><option value="bn">বাংলা</option></select><button id="new">New conversation</button></div>
+      <div class="chat" id="chat">${chat.map(m => `<div class="bubble ${m.role === 'customer' ? 'customer' : ''}">${e(m.text)}</div>${productCards(m.products)}`).join('') || '<div class="empty">Start a conversation to test the bot.</div>'}</div>
+      <form class="compose" id="compose"><input name="text" placeholder="Ask about a product…" aria-label="Message" required ${sim ? '' : 'disabled'}><button ${sim ? '' : 'disabled'}>Send</button></form></div>
+      <div class="card"><h2>Test scenarios</h2><p>Click to send these as the customer.</p>${scenarios.map(t => `<p><button class="secondary" data-say="${e(t)}">${e(t)}</button></p>`).join('')}<small>Checkout uses explicit commands. Use fictional customer data while testing.</small></div></div>`);
+    $('#new').onclick = async () => { try { sim = await api('/portal/simulator', { language: $('#language').value }); chat = []; render(); toast('Conversation started'); } catch (err) { toast(err.message); } };
+    $('#compose').onsubmit = async ev => { ev.preventDefault(); await say(new FormData(ev.target).get('text')); };
+    $$('[data-say]').forEach(b => { b.onclick = () => say(b.dataset.say); });
+    $('#chat').scrollTop = 99999;
+    return;
+  }
+  if (page === 'Live inbox') {
+    shell(heading('Live inbox', 'Inspect conversations and manage human handoff.') +
+      `<div class="two"><div class="card"><h2>Conversations</h2>${conversations.map(c => `<button class="secondary conversation" data-conv="${e(c.id)}">${short(c.id)} · ${e(c.stage)}</button>`).join('') || 'No conversations yet.'}<button id="refresh">Refresh</button></div>
+      <div class="card" id="thread"><div class="empty">Select a conversation.</div></div></div>`);
+    $('#refresh').onclick = load;
+    $$('[data-conv]').forEach(b => { b.onclick = () => thread(b.dataset.conv); });
+    return;
+  }
+  if (page === 'Channels') {
+    shell(heading('Connected channels', 'Manage your Messenger integration.') +
+      `<div class="card"><div class="row"><h2>Facebook Messenger</h2>${status(health.messenger || 'disabled')}</div><p>The local connector uses server-side configuration. Seller OAuth connection is not available in this build.</p><button id="events">View event diagnostics</button><div id="eventslist"></div></div>
+      <div class="card"><h2>Connection checklist</h2><p>1. Create a Meta developer app and test Page.</p><p>2. Put the Page ID, token, app secret and webhook verification token in .env.</p><p>3. Configure HTTPS webhook forwarding as described in docs/MESSENGER.md.</p><p>4. Restart and test with authorised users.</p><small>WhatsApp and Instagram are future channels.</small></div>`);
+    $('#events').onclick = async () => {
+      try { const a = await api('/api/messenger/inbox'), b = await api('/api/messenger/outbox'); $('#eventslist').textContent = `Incoming events: ${a.inbox.length} · Outgoing events: ${b.outbox.length}`; } catch (err) { toast(err.message); }
+    };
+    return;
+  }
+  if (page === 'AI settings') {
+    const sub = subscription.subscription;
+    shell(heading('AI settings', 'The AI provider is configured on the server.') +
+      `<div class="card"><h2>AI replies</h2><p>${health.ai_enabled ? `Enabled · model ${e(health.ai_model)}` : 'Disabled: catalogue rules are answering.'}</p>
+      <p>This month: <strong>${sub.ai_used} of ${sub.ai_limit}</strong> AI replies used on the ${e(sub.effective_plan)} plan.</p><progress max="${sub.ai_limit}" value="${sub.ai_used}"></progress>
+      <p class="muted">Claude writes replies to free-text product questions from your catalogue. Prices and stock are always added from your database. When the monthly allowance is used up, the bot keeps answering with catalogue rules.</p>
+      <p class="muted">Server setup: set AI_ENABLED=true, ANTHROPIC_API_KEY and ANTHROPIC_MODEL (default claude-haiku-5-5) in .env, then restart.</p></div>`);
+    return;
+  }
+  if (page === 'Subscription') { subscriptionPage(); return; }
+  shell(heading('Settings', 'Account and workspace details.') + `<div class="card"><h2>${e(user.name)}</h2><p>${e(user.email)}</p><p>Role: ${e(user.role)}</p><p>Sessions expire after eight hours. To change your password, ask the platform admin to reset it.</p></div>`);
+}
+
+function subscriptionPage() {
+  const { subscription: sub, plans, payments, payment_numbers: numbers } = subscription;
+  const waiting = payments.find(p => p.status === 'pending');
+  const current = plans.find(p => p.id === sub.effective_plan);
+  const planState = sub.effective_plan === 'free'
+    ? (sub.expired ? `<p class="notice warn">Your ${e(sub.plan)} plan expired. You are on the Free plan until you renew.</p>` : '<p>You are on the Free plan.</p>')
+    : `<p>Active until <strong>${date(sub.expires_at)}</strong> (${daysLeft(sub.expires_at)} days left). Renewing adds 30 days to the end date.</p>`;
+  shell(heading('Subscription', 'Choose a plan and pay with bKash or Nagad. Plans start after the admin verifies your payment.') +
+    `<div class="two"><div class="card"><div class="row"><h2>${e(current.name)} plan</h2>${status(sub.status)}</div>${planState}
+      <p>AI replies this month: <strong>${sub.ai_used} / ${sub.ai_limit}</strong></p><progress max="${sub.ai_limit}" value="${sub.ai_used}"></progress>
+      ${sub.ai_remaining === 0 ? '<p class="notice warn">AI allowance used up. Customers still get catalogue replies.</p>' : ''}</div>
+    <div class="card"><h2>How payment works</h2><ol class="paysteps"><li>Pick a plan below.</li><li>Send the exact amount with bKash or Nagad (Send Money or Payment) to the number shown.</li><li>Enter the number you paid from and the transaction ID (TrxID) from the confirmation SMS.</li><li>The admin verifies it, usually within a few hours, and your plan starts.</li></ol></div></div>
+    ${waiting ? `<div class="notice">Your payment of <strong>${money(waiting.amount_minor)}</strong> via ${e(waiting.method)} (TrxID ${e(waiting.trx_id)}) for the <strong>${e(waiting.plan)}</strong> plan is waiting for verification.</div>` : ''}
+    <div class="plangrid">${planCards(plans, T.en, plan => {
+      if (plan.id === 'free') return `<button class="secondary" disabled>${sub.effective_plan === 'free' ? 'Current plan' : 'Included'}</button>`;
+      const label = sub.effective_plan === plan.id ? 'Renew for 30 days' : `Upgrade to ${plan.name}`;
+      return `<button data-buy="${e(plan.id)}" ${waiting ? 'disabled' : ''}>${e(label)}</button>`;
+    })}</div>
+    <div id="payform"></div>
+    <div class="card"><h2>Payment history</h2>${table(['Date', 'Plan', 'Amount', 'Method', 'Paid from', 'TrxID', 'Status', 'Note'], payments.map(p =>
+      `<tr><td>${e(new Date(p.created_at).toLocaleDateString('en-GB'))}</td><td>${e(p.plan)}</td><td>${money(p.amount_minor)}</td><td>${e(p.method)}</td><td>${e(p.sender)}</td><td>${e(p.trx_id)}</td><td>${status(p.status)}</td><td>${e(p.reason || '')}</td></tr>`))}</div>`);
+  const openForm = planId => {
+    const plan = plans.find(p => p.id === planId);
+    const numberFor = method => numbers[method] ? `<strong>${e(numbers[method])}</strong>` : '<em>not configured yet (admin: set PAYMENT_' + method.toUpperCase() + '_NUMBER in .env)</em>';
+    $('#payform').innerHTML = `<div class="card payform"><h2>Pay for ${e(plan.name)}: ${money(plan.price_minor)}</h2>
+      <form id="payment" class="formgrid" novalidate>
+        <fieldset class="full methods"><legend>Payment method</legend>
+          <label class="inline"><input type="radio" name="method" value="bkash" checked> bKash: send to ${numberFor('bkash')}</label>
+          <label class="inline"><input type="radio" name="method" value="nagad"> Nagad: send to ${numberFor('nagad')}</label></fieldset>
+        <div><label for="sender">Number you paid from</label><input id="sender" name="sender" inputmode="tel" placeholder="01XXXXXXXXX" required></div>
+        <div><label for="trx">Transaction ID (TrxID)</label><input id="trx" name="trx_id" placeholder="e.g. 9A7B3C2D1E" required autocomplete="off"></div>
+        <div id="payerror" class="formerror full" role="alert"></div>
+        <div class="full row"><button id="paysubmit">Submit for verification</button><button type="button" class="secondary" id="paycancel">Cancel</button></div>
+      </form></div>`;
+    $('#paycancel').onclick = () => { $('#payform').innerHTML = ''; };
+    $('#payment').onsubmit = async ev => {
+      ev.preventDefault();
+      const data = Object.fromEntries(new FormData(ev.target));
+      try {
+        $('#paysubmit').disabled = true;
+        await api('/portal/subscription/request', { plan: planId, method: data.method, sender: data.sender, trx_id: data.trx_id });
+        pendingPlan = null; toast('Payment submitted. The admin will verify it soon.'); await load();
+      } catch (err) { $('#payerror').textContent = err.message; $('#paysubmit').disabled = false; }
+    };
+    $('#sender').focus();
+  };
+  $$('[data-buy]').forEach(b => { b.onclick = () => openForm(b.dataset.buy); });
+  if (pendingPlan && !waiting && plans.some(p => p.id === pendingPlan)) { openForm(pendingPlan); pendingPlan = null; }
+}
+
+const imageUrl = p => `/portal/images/${encodeURIComponent(p.sku)}?v=${encodeURIComponent(p.image_version || '')}`;
+const thumb = p => p.has_image
+  ? `<img class="thumb" src="${e(imageUrl(p))}" alt="${e(p.name)}" loading="lazy">`
+  : '<span class="thumb empty-thumb" aria-hidden="true">▦</span>';
+// Product pictures shown under a bot reply in the playground (customers never see stock counts).
+function productCards(list) {
+  const withImages = (list || []).filter(p => p.has_image);
+  if (!withImages.length) return '';
+  return `<div class="productcards">${withImages.map(p => `<figure class="productcard"><img src="${e(imageUrl(p))}" alt="${e(p.name)} ${e(p.variant)}" loading="lazy">
+    <figcaption><strong>${e(p.name)}</strong><br><small>${e(p.variant)} · ${money(p.price_minor)}${p.in_stock ? '' : ' · Out of stock'}</small></figcaption></figure>`).join('')}</div>`;
+}
+
+const readAsDataUrl = file => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(reader.result);
+  reader.onerror = () => reject(new Error('Could not read the file'));
+  reader.readAsDataURL(file);
+});
+
+function imageSection(p) {
+  if (!p.sku) return '<div class="full imagebox"><p class="muted">Save the product first, then you can add a picture.</p></div>';
+  return `<div class="full imagebox"><div class="imagepreview">${p.has_image ? `<img src="${e(imageUrl(p))}" alt="${e(p.name)}">` : '<span class="empty-thumb big-thumb" aria-hidden="true">▦</span>'}</div>
+    <div><label for="imagefile">Product picture</label><input type="file" id="imagefile" accept="image/jpeg,image/png,image/webp">
+    <small>JPG, PNG or WebP, up to 1 MB. Customers see it next to the product in chat.</small>
+    <div class="row imageactions"><button type="button" id="uploadimage">Upload picture</button>${p.has_image ? '<button type="button" class="danger" id="removeimage">Remove picture</button>' : ''}</div>
+    <div id="imageerror" class="formerror" role="alert"></div></div></div>`;
+}
+
+function bindImage(p) {
+  if (!p.sku) return;
+  const reopen = async message => { toast(message); await load(); page = 'Products'; edit(products.find(x => x.sku === p.sku) || p); };
+  $('#uploadimage').onclick = async () => {
+    const file = $('#imagefile').files[0], error = $('#imageerror');
+    error.textContent = '';
+    if (!file) { error.textContent = 'Choose a picture first.'; return; }
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) { error.textContent = 'Use a JPG, PNG or WebP picture.'; return; }
+    if (file.size > 1024 * 1024) { error.textContent = 'The picture must be 1 MB or smaller. Try resizing it.'; return; }
+    try { $('#uploadimage').disabled = true; await api(`/api/products/${encodeURIComponent(p.sku)}/image`, { image: await readAsDataUrl(file) }); await reopen('Picture uploaded'); }
+    catch (err) { error.textContent = err.message; $('#uploadimage').disabled = false; }
+  };
+  if ($('#removeimage')) $('#removeimage').onclick = async () => {
+    if (!confirm('Remove this picture?')) return;
+    try { await api(`/api/products/${encodeURIComponent(p.sku)}/image/delete`, {}); await reopen('Picture removed'); } catch (err) { toast(err.message); }
+  };
+}
+
+function edit(p) {
+  $('#editor').innerHTML = `<div class="card"><h2>${p.sku ? 'Edit' : 'Add'} product</h2><form id="product" class="formgrid">${imageSection(p)}${[
+    ['sku', 'SKU', p.sku], ['name', 'Name', p.name], ['variant', 'Variant', p.variant], ['price', 'Price (BDT)', p.price_minor ? p.price_minor / 100 : ''],
+    ['stock', 'Stock', p.stock ?? 0], ['keywords', 'Search keywords (comma separated)', p.keywords?.join(', ')],
+  ].map(([n, l, v]) => `<div><label for="f-${n}">${l}</label><input id="f-${n}" name="${n}" value="${e(v)}" ${n === 'sku' && p.sku ? 'readonly' : ''} ${n === 'keywords' ? '' : 'required'}></div>`).join('')}<button class="full">Save product</button></form></div>`;
+  $('#product').onsubmit = async ev => {
+    ev.preventDefault();
+    const f = Object.fromEntries(new FormData(ev.target));
+    try {
+      await api('/api/products', { sku: f.sku.toUpperCase(), name: f.name, variant: f.variant, price_minor: Math.round(Number(f.price) * 100), stock: Number(f.stock), keywords: f.keywords.split(',').map(x => x.trim()).filter(Boolean) });
+      const isNew = !p.sku;
+      await load(); toast(isNew ? 'Product saved. You can now add a picture.' : 'Product saved');
+      if (isNew) edit(products.find(x => x.sku === f.sku.toUpperCase()) || {});
+    } catch (err) { toast(err.message); }
+  };
+  bindImage(p);
+  $('#f-name').focus();
+}
+
+async function importCsv(input) {
+  const file = input.files[0]; input.value = '';
+  if (!file) return;
+  const out = $('#csvresult');
+  if (file.size > 250000) { toast('CSV file is too large (max 250 KB)'); return; }
+  try {
+    const result = await api('/api/products/import', { csv: await file.text() });
+    out.innerHTML = ''; toast(`Imported ${result.imported} product(s)`); await load();
+  } catch (err) {
+    out.innerHTML = `<div class="notice warn"><strong>${e(err.message)}</strong>${(err.data?.errors || []).map(x => `<p>Row ${e(x.row)}: ${e(x.message)}</p>`).join('')}</div>`;
+  }
+}
+
+async function say(text) {
+  if (!sim) return toast('Start a conversation first');
+  try {
+    const r = await api('/portal/chat', { text, message_id: crypto.randomUUID() });
+    chat.push({ role: 'customer', text });
+    chat.push({ role: 'bot', text: r.reply || 'Human handoff active; no automated reply.', products: r.products || [] });
+    await load();
+  } catch (err) { toast(err.message); }
+}
+
+async function thread(id) {
+  try {
+    const r = await api('/api/conversations/' + id + '/messages');
+    const c = conversations.find(x => x.id === id);
+    $('#thread').innerHTML = `<h2>Conversation ${short(id)}</h2><div class="chat">${r.messages.map(m => `<div class="bubble ${m.role === 'customer' ? 'customer' : ''}"><small>${e(m.role)}</small><br>${e(m.text)}</div>`).join('')}</div>
+      ${c.human ? '<form class="compose" id="reply"><input name="text" required placeholder="Local seller reply" aria-label="Seller reply"><button>Send</button></form><button id="resume">Resume bot</button>' : '<p>Bot active. The customer can request /human.</p>'}`;
+    if (c.human) {
+      $('#reply').onsubmit = async ev => { ev.preventDefault(); try { await api('/api/conversations/' + id + '/reply', { text: new FormData(ev.target).get('text') }); thread(id); } catch (err) { toast(err.message); } };
+      $('#resume').onclick = async () => { await api('/api/conversations/' + id + '/resume', {}); await load(); thread(id); };
+    }
+  } catch (err) { toast(err.message); }
+}
+
+// ---------- admin console ----------
+async function adminRender() {
+  try {
+    if (page === 'Overview') {
+      const [{ sellers }, { payments }] = await Promise.all([api('/admin/sellers'), api('/admin/payments')]);
+      const month = new Date().toISOString().slice(0, 7);
+      const revenue = payments.filter(p => p.status === 'approved' && String(p.decided_at).startsWith(month)).reduce((sum, p) => sum + p.amount_minor, 0);
+      const pendingCount = payments.filter(p => p.status === 'pending').length;
+      shell(heading('Platform administration', 'Sellers, plans and payments.') +
+        (pendingCount ? `<div class="notice">${pendingCount} payment(s) waiting for verification. <button class="link" data-goto="Payments">Review now</button></div>` : '') +
+        `<div class="grid">${metric('Sellers', sellers.length)}${metric('Paid plans active', sellers.filter(s => s.subscription.effective_plan !== 'free').length)}${metric('Pending payments', pendingCount)}${metric('Revenue this month', money(revenue))}</div>
+        <div class="card"><h2>Plan mix</h2>${['free', 'basic', 'pro'].map(plan => { const n = sellers.filter(s => s.subscription.effective_plan === plan).length; return `<p>${e(plan)} · ${n}</p><progress max="${Math.max(1, sellers.length)}" value="${n}"></progress>`; }).join('')}
+        <p class="muted">Suspended sellers: ${sellers.filter(s => s.subscription.status === 'suspended').length}</p></div>`);
+      $$('[data-goto]').forEach(b => { b.onclick = () => { page = b.dataset.goto; render(); }; });
+      return;
+    }
+    if (page === 'Sellers') { await adminSellers(); return; }
+    if (page === 'Payments') { await adminPayments(); return; }
+    const { accounts } = await api('/admin/accounts');
+    shell(heading('Settings', 'Portal accounts.') + `<div class="card">${table(['Name', 'Email', 'Role'], accounts.map(a => `<tr><td>${e(a.name)}</td><td>${e(a.email)}</td><td>${status(a.role)}</td></tr>`))}
+      <p class="muted">Payment numbers shown to sellers come from PAYMENT_BKASH_NUMBER and PAYMENT_NAGAD_NUMBER in .env.</p></div>`);
+  } catch (err) { toast(err.message); }
+}
+
+async function adminSellers() {
+  const { sellers } = await api('/admin/sellers');
+  const selected = sellers.find(s => s.tenant_id === adminSelected);
+  shell(heading('Sellers', 'Plans, usage and account controls.') +
+    `<div class="card">${table(['Seller', 'Plan', 'Expires', 'Status', 'AI replies', 'Products / orders', ''], sellers.map(s =>
+      `<tr><td><strong>${e(s.name)}</strong><br><small>${e(s.email)}</small></td><td>${e(s.subscription.effective_plan)}${s.subscription.expired ? ' <small>(expired)</small>' : ''}</td><td>${date(s.subscription.expires_at)}</td>
+      <td>${status(s.subscription.status)}</td><td>${s.subscription.ai_used} / ${s.subscription.ai_limit}</td><td>${s.stats.products} / ${s.stats.orders}</td>
+      <td><button class="secondary" data-manage="${e(s.tenant_id)}">Manage</button></td></tr>`))}</div>
+    <div id="manage">${selected ? manageCard(selected) : ''}</div>`);
+  $$('[data-manage]').forEach(b => { b.onclick = () => { adminSelected = b.dataset.manage; adminSellers(); }; });
+  if (selected) bindManage(selected);
+}
+
+function manageCard(s) {
+  const sub = s.subscription;
+  return `<div class="card"><div class="row"><h2>Manage ${e(s.name)}</h2>${status(sub.status)}</div>
+    ${sub.status === 'suspended' ? `<p class="notice warn">Suspended: ${e(sub.suspended_reason || 'no reason given')}. The seller cannot sign in and the bot does not reply.</p>` : ''}
+    <div class="two">
+      <div><h3>Plan</h3><p>Current: <strong>${e(sub.effective_plan)}</strong>${sub.expires_at ? ` until ${date(sub.expires_at)}` : ''}</p>
+        <form id="planform" class="formgrid"><div><label for="plan">Plan</label><select id="plan" name="plan"><option value="free">Free</option><option value="basic">Basic</option><option value="pro">Pro</option></select></div>
+        <div><label for="days">Days</label><input id="days" name="days" type="number" min="1" max="366" value="30"></div><button class="full">Set plan</button></form></div>
+      <div><h3>Account</h3>
+        ${sub.status === 'suspended' ? '<button id="reactivate">Reactivate seller</button>' : '<form id="suspendform"><label for="reason">Suspension reason</label><input id="reason" name="reason" minlength="3" maxlength="200" required placeholder="e.g. Unpaid invoice / policy violation"><button class="danger">Suspend seller</button></form>'}
+        <h3>Security</h3><div class="row"><button class="secondary" id="rotate">Rotate API token</button><button class="secondary" id="resetpw">Reset password</button></div>
+        <p class="muted small">Rotating the token invalidates the old one immediately; the portal keeps working with the new one. Resetting the password signs the seller out.</p>
+        <div id="newpw" role="status"></div></div>
+    </div></div>`;
+}
+
+function bindManage(s) {
+  const act = async (action, body = {}, message) => {
+    try { const r = await api(`/admin/sellers/${s.tenant_id}/${action}`, body); toast(message); return r; } catch (err) { toast(err.message); return null; }
+  };
+  $('#plan').value = s.subscription.effective_plan;
+  $('#planform').onsubmit = async ev => { ev.preventDefault(); const f = Object.fromEntries(new FormData(ev.target)); if (await act('plan', { plan: f.plan, days: Number(f.days) }, 'Plan updated')) adminSellers(); };
+  if ($('#reactivate')) $('#reactivate').onclick = async () => { if (await act('reactivate', {}, 'Seller reactivated')) adminSellers(); };
+  if ($('#suspendform')) $('#suspendform').onsubmit = async ev => { ev.preventDefault(); if (!confirm(`Suspend ${s.name}? Their bot will stop replying.`)) return; if (await act('suspend', { reason: new FormData(ev.target).get('reason') }, 'Seller suspended')) adminSellers(); };
+  $('#rotate').onclick = async () => { if (confirm('Rotate this seller’s API token?')) await act('rotate-token', {}, 'API token rotated'); };
+  $('#resetpw').onclick = async () => {
+    if (!confirm(`Reset the password for ${s.email}?`)) return;
+    const r = await act('reset-password', {}, 'Password reset');
+    if (r) $('#newpw').innerHTML = `<p class="notice">New password for ${e(s.email)}: <code>${e(r.password)}</code><br><small>Shown once. Send it to the seller privately.</small></p>`;
+  };
+}
+
+async function adminPayments() {
+  const { payments } = await api('/admin/payments' + (adminTab === 'all' ? '' : '?status=' + adminTab));
+  shell(heading('Payments', 'Check each TrxID in your bKash/Nagad merchant app before approving.') +
+    `<div class="tabs" role="tablist">${['pending', 'approved', 'rejected', 'all'].map(tab => `<button role="tab" class="${tab === adminTab ? '' : 'secondary'}" aria-selected="${tab === adminTab}" data-tab="${tab}">${tab[0].toUpperCase() + tab.slice(1)}</button>`).join('')}</div>
+    <div class="card">${table(['Date', 'Seller', 'Plan', 'Amount', 'Method', 'Paid from', 'TrxID', 'Status', ''], payments.map(p =>
+      `<tr><td>${e(new Date(p.created_at).toLocaleString('en-GB'))}</td><td>${e(p.seller_name)}<br><small>${e(p.seller_email)}</small></td><td>${e(p.plan)}</td><td>${money(p.amount_minor)}</td><td>${e(p.method)}</td><td>${e(p.sender)}</td><td><code>${e(p.trx_id)}</code></td><td>${status(p.status)}${p.reason ? `<br><small>${e(p.reason)}</small>` : ''}</td>
+      <td class="actions">${p.status === 'pending' ? `<button data-pay="${e(p.id)}/approve">Approve</button><button class="danger" data-pay="${e(p.id)}/reject">Reject</button>` : ''}</td></tr>`))}</div>`);
+  $$('[data-tab]').forEach(b => { b.onclick = () => { adminTab = b.dataset.tab; adminPayments(); }; });
+  $$('[data-pay]').forEach(b => { b.onclick = async () => {
+    const [id, decision] = b.dataset.pay.split('/');
+    let reason = null;
+    if (decision === 'reject') { reason = prompt('Reason shown to the seller (e.g. "TrxID not found"):'); if (!reason) return; }
+    else if (!confirm('Approve this payment? The plan starts immediately.')) return;
+    try { await api(`/admin/payments/${id}/${decision}`, { reason }); toast(decision === 'approve' ? 'Payment approved, plan activated' : 'Payment rejected'); adminPayments(); } catch (err) { toast(err.message); }
+  }; });
+}
+
+api('/auth/me').then(u => { user = u; return load(); }).catch(() => landing());
