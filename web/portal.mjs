@@ -32,13 +32,14 @@ function productionOrigin(env) {
 
 /**
  * Builds the portal. Throws a readable Error on bad configuration.
+ * `database` overrides the configured database (tests use {} for an in-memory one).
  * @returns {Promise<{handler: Function, core: object, production: boolean, publicOrigin: string|null, port: number, close: Function}>}
  */
-export async function createPortal(env = process.env) {
+export async function createPortal(env = process.env, { database } = {}) {
   const production = isProduction(env);
   const vault = createVault(env.DATA_KEY);
   const publicOrigin = production ? productionOrigin(env) : null;
-  if (production && !env.DATABASE_URL) throw new Error('Set DATABASE_URL (Supabase Session pooler connection string).');
+  if (production && !database && !env.DATABASE_URL) throw new Error('Set DATABASE_URL (Supabase Session pooler connection string).');
   const port = production ? Number(env.PORT || 8080) : Number(env.UI_PORT || 3100);
   const allowedHosts = production ? [new URL(publicOrigin).host] : [`localhost:${port}`, `127.0.0.1:${port}`];
   const COOKIE = production ? '__Host-growup' : 'growup';
@@ -47,7 +48,7 @@ export async function createPortal(env = process.env) {
 
   // ---- Core bot API, reachable only from inside this process ----
   const core = await createApp({
-    database: databaseConfig(env), dataKey: env.DATA_KEY, aiEnabled: env.AI_ENABLED === 'true',
+    database: database ?? databaseConfig(env), dataKey: env.DATA_KEY, aiEnabled: env.AI_ENABLED === 'true',
     modelKey: env.ANTHROPIC_API_KEY, model: env.ANTHROPIC_MODEL, messenger: messengerConfig(env),
   });
   await new Promise(resolve => core.server.listen(0, '127.0.0.1', resolve));
@@ -284,6 +285,48 @@ export async function createPortal(env = process.env) {
     fail(404, 'Not found');
   }
 
+  // ---- Signed-in account: change own password / sign-in email (current password required) ----
+  function passwordMatches(row, password) {
+    const actual = scryptSync(String(password ?? ''), row.salt, 64);
+    return timingSafeEqual(actual, Buffer.from(row.password, 'hex'));
+  }
+  async function handleOwnAccount(res, a, path, body) {
+    accountLimit(a.email); // bounds guessing of the current password
+    if (!passwordMatches(a, body.current_password)) fail(401, 'Current password is incorrect');
+    if (path === '/auth/password') {
+      const next = String(body.new_password ?? '');
+      if (next.length < 12 || next.length > 128) fail(400, 'New password must be 12–128 characters');
+      if (next === String(body.current_password)) fail(400, 'Choose a new password that is different from the current one');
+      const salt = randomHex();
+      await store.transaction(async () => {
+        await db.run('UPDATE portal_accounts SET salt=?, password=? WHERE email=?', [salt, passwordHash(next, salt), a.email]);
+        // Sign out every other device; this browser stays signed in.
+        await db.run('DELETE FROM portal_sessions WHERE email=? AND id<>?', [a.email, a.sid]);
+        if (a.tenant) await store.audit(a.tenant, 'portal_password_changed', a.tenant);
+      });
+      return send(res, 200, { status: 'changed' });
+    }
+    const next = String(body.new_email ?? '').trim().toLowerCase();
+    if (!/^\S+@\S+\.\S+$/.test(next) || next.length > 150) fail(400, 'Enter a valid email address');
+    if (next === a.email) fail(400, 'This is already your sign-in email');
+    try {
+      await store.transaction(async () => {
+        if (await db.one('SELECT 1 AS x FROM portal_accounts WHERE email=?', [next])) fail(409, 'An account with this email already exists');
+        // The seller's stored API credential is encrypted with the email as context: re-encrypt it for the new email.
+        const credential = a.credential ? vault.seal(vault.open(a.credential, a.email), next) : '';
+        await db.run('INSERT INTO portal_accounts(email,name,tenant,credential,salt,password,role) VALUES(?,?,?,?,?,?,?)',
+          [next, a.name, a.tenant, credential, a.salt, a.password, a.role]);
+        await db.run('UPDATE portal_sessions SET email=? WHERE email=?', [next, a.email]);
+        await db.run('DELETE FROM portal_accounts WHERE email=?', [a.email]);
+        if (a.tenant) await store.audit(a.tenant, 'portal_email_changed', a.tenant);
+      });
+    } catch (error) {
+      if (error?.code === '23505') fail(409, 'An account with this email already exists');
+      throw error;
+    }
+    return send(res, 200, { name: a.name, role: a.role, email: next });
+  }
+
   /** Facebook Messenger webhook: passed through unchanged; the core API checks Meta's signature. */
   async function messengerWebhook(req, res, url) {
     const init = { method: req.method, headers: {} };
@@ -342,6 +385,7 @@ export async function createPortal(env = process.env) {
       const a = await account(req);
       if (!a) fail(401, 'Sign in required');
       if (path === '/auth/me') return send(res, 200, { name: a.name, role: a.role, email: a.email });
+      if ((path === '/auth/password' || path === '/auth/email') && method === 'POST') return await handleOwnAccount(res, a, path, body);
       if (path === '/auth/logout' && method === 'POST') {
         await db.run('DELETE FROM portal_sessions WHERE id=?', [a.sid]); // also removes its playground conversation
         res.setHeader('Set-Cookie', `${COOKIE}=; ${cookieFlags}; Max-Age=0`);

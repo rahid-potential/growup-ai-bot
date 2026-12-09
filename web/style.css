@@ -192,3 +192,9 @@ details p { color: var(--muted) }
 .productcard img { width: 150px; height: 130px; object-fit: cover; display: block }
 .productcard figcaption { padding: 8px 10px; font-size: 13px; line-height: 1.35 }
 @media (max-width: 520px) { .imagebox { grid-template-columns: 1fr } }
+
+/* Settings: change password / email cards */
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start }
+.grid2 .card { margin: 0 }
+.grid2 form button { margin-top: 14px }
+@media (max-width: 760px) { .grid2 { grid-template-columns: 1fr } }

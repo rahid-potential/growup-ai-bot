@@ -10,7 +10,7 @@ npm run setup      # once: creates .env, a private local database and a demo sho
 npm run portal     # then open http://127.0.0.1:3100
 ```
 
-Locally the database is an embedded Postgres (PGlite) in `data/pglite`, so no database server is needed. Set `DATABASE_URL` in `.env` to use Supabase instead. The first portal launch writes random seller and administrator passwords to `data/portal-login.txt`. Do not share that file. If setup was already run but the login file or `.local-credentials.json` is missing, the portal creates a fresh demo shop and new logins instead of failing. `npm test` runs the 55 automated tests.
+Locally the database is an embedded Postgres (PGlite) in `data/pglite`, so no database server is needed. Set `DATABASE_URL` in `.env` to use Supabase instead. The first portal launch writes random seller and administrator passwords to `data/portal-login.txt`. Do not share that file. If setup was already run but the login file or `.local-credentials.json` is missing, the portal creates a fresh demo shop and new logins instead of failing. `npm test` runs the 57 automated tests. Signed-in users change their own password and sign-in email under **Settings**.
 
 Opening the portal shows the public landing page (English/বাংলা switch, features, pricing, FAQ). "Sign in" and "Start free" lead to the account forms.
 

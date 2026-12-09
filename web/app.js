@@ -174,7 +174,7 @@ function auth(register = false) {
         <button id="submit">${register ? 'Create account' : 'Sign in'}</button>
       </form>
       <p class="muted center">${register ? 'Already have an account?' : 'New seller?'} <button class="link" id="switch">${register ? 'Sign in' : 'Create a free account'}</button></p>
-      ${register ? '' : '<p class="muted center small">Forgot your password? Ask the platform admin to reset it.</p>'}
+      ${register ? '' : '<p class="muted center small">Forgot your password? Ask the platform admin to reset it. Signed in? Change it under Settings.</p>'}
     </section></div>`;
   $('#home').onclick = landing;
   $('#switch').onclick = () => auth(!register);
@@ -327,7 +327,62 @@ function render() {
     return;
   }
   if (page === 'Subscription') { subscriptionPage(); return; }
-  shell(heading('Settings', 'Account and workspace details.') + `<div class="card"><h2>${e(user.name)}</h2><p>${e(user.email)}</p><p>Role: ${e(user.role)}</p><p>Sessions expire after eight hours. To change your password, ask the platform admin to reset it.</p></div>`);
+  shell(heading('Settings', 'Account and workspace details.') + `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p><p>Role: ${e(user.role)}</p><p class="muted">Sessions expire after eight hours.</p></div>` + accountCards());
+  bindAccountForms();
+}
+
+// ---------- own account: change password / sign-in email (admin and sellers) ----------
+function accountCards() {
+  return `<div class="grid2">
+    <div class="card"><h2>Change password</h2>
+      <form id="pwform" novalidate>
+        <label for="pw_current">Current password</label><input id="pw_current" name="current_password" type="password" required autocomplete="current-password">
+        <label for="pw_new">New password</label><input id="pw_new" name="new_password" type="password" minlength="12" maxlength="128" required autocomplete="new-password" aria-describedby="pw_hint">
+        <label for="pw_repeat">Repeat new password</label><input id="pw_repeat" name="repeat" type="password" minlength="12" maxlength="128" required autocomplete="new-password">
+        <div class="pwrow"><small id="pw_hint">At least 12 characters. Other devices will be signed out.</small><label class="inline"><input type="checkbox" id="pw_show"> Show</label></div>
+        <div id="pw_error" class="formerror" role="alert" aria-live="assertive"></div>
+        <button id="pw_submit">Change password</button>
+      </form></div>
+    <div class="card"><h2>Change sign-in email</h2>
+      <form id="emailform" novalidate>
+        <label for="em_new">New email address</label><input id="em_new" name="new_email" type="email" required autocomplete="email">
+        <label for="em_current">Current password</label><input id="em_current" name="current_password" type="password" required autocomplete="current-password">
+        <div id="em_error" class="formerror" role="alert" aria-live="assertive"></div>
+        <button id="em_submit">Change email</button>
+      </form></div>
+  </div>`;
+}
+function bindAccountForms() {
+  $('#pw_show').onchange = ev => { for (const id of ['#pw_current', '#pw_new', '#pw_repeat']) $(id).type = ev.target.checked ? 'text' : 'password'; };
+  $('#pwform').onsubmit = async ev => {
+    ev.preventDefault();
+    const data = Object.fromEntries(new FormData(ev.target)), error = $('#pw_error');
+    error.textContent = '';
+    if (!data.current_password) { error.textContent = 'Enter your current password.'; return; }
+    if (String(data.new_password).length < 12) { error.textContent = 'New password must be at least 12 characters.'; return; }
+    if (data.new_password !== data.repeat) { error.textContent = 'The new passwords do not match.'; return; }
+    $('#pw_submit').disabled = true;
+    try {
+      await api('/auth/password', { current_password: data.current_password, new_password: data.new_password });
+      ev.target.reset();
+      toast('Password changed. Other devices were signed out.');
+    } catch (err) { error.textContent = err.message; }
+    $('#pw_submit').disabled = false;
+  };
+  $('#emailform').onsubmit = async ev => {
+    ev.preventDefault();
+    const data = Object.fromEntries(new FormData(ev.target)), error = $('#em_error');
+    error.textContent = '';
+    if (!/^\S+@\S+\.\S+$/.test(data.new_email)) { error.textContent = 'Enter a valid email address.'; return; }
+    if (!data.current_password) { error.textContent = 'Enter your current password.'; return; }
+    $('#em_submit').disabled = true;
+    try {
+      const updated = await api('/auth/email', data);
+      user = { ...user, email: updated.email };
+      toast(`Sign-in email changed to ${updated.email}.`);
+      render();
+    } catch (err) { error.textContent = err.message; $('#em_submit').disabled = false; }
+  };
 }
 
 function subscriptionPage() {
@@ -500,8 +555,11 @@ async function adminRender() {
     if (page === 'Sellers') { await adminSellers(); return; }
     if (page === 'Payments') { await adminPayments(); return; }
     const { accounts } = await api('/admin/accounts');
-    shell(heading('Settings', 'Portal accounts.') + `<div class="card">${table(['Name', 'Email', 'Role'], accounts.map(a => `<tr><td>${e(a.name)}</td><td>${e(a.email)}</td><td>${status(a.role)}</td></tr>`))}
-      <p class="muted">Payment numbers shown to sellers come from PAYMENT_BKASH_NUMBER and PAYMENT_NAGAD_NUMBER in .env.</p></div>`);
+    shell(heading('Settings', 'Your admin account and all portal accounts.') +
+      `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p></div>` + accountCards() +
+      `<div class="card"><h2>Portal accounts</h2>${table(['Name', 'Email', 'Role'], accounts.map(a => `<tr><td>${e(a.name)}</td><td>${e(a.email)}</td><td>${status(a.role)}</td></tr>`))}
+      <p class="muted">Payment numbers shown to sellers come from the PAYMENT_BKASH_NUMBER and PAYMENT_NAGAD_NUMBER settings.</p></div>`);
+    bindAccountForms();
   } catch (err) { toast(err.message); }
 }
 
