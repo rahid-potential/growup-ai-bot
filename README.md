@@ -6,7 +6,7 @@ This package is a working local prototype, not a completed commercial SaaS or an
 
 ## Run the complete demonstration
 
-Install **Node.js 22.16+** and run `npm install` once. No paid account is needed for the local demo. To put it online (Supabase + Railway), see [DEPLOY.md](DEPLOY.md). The graphical seller portal is described in [PORTAL_README.md](PORTAL_README.md).
+Install **Node.js 22.16+** and run `npm install` once. No paid account is needed for the local demo. To put it online (Supabase + Vercel), see [DEPLOY.md](DEPLOY.md). The graphical seller portal is described in [PORTAL_README.md](PORTAL_README.md).
 
 ```bash
 node --version

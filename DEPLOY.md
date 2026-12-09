@@ -1,108 +1,81 @@
-# Put GrowUp AI online: Supabase (database) + Railway (app)
+# Put GrowUp AI online: Supabase (database) + Vercel (app)
 
-The whole app (website, seller portal, admin console, bot and Messenger webhook) runs as **one Railway service**.
-Its data lives in a **Supabase Postgres** database. The tables are created automatically on the first start.
+The whole app (website, seller portal, admin console, bot and Messenger webhook) runs as **one Vercel
+serverless function** (`api/index.mjs`). The data lives in a **Supabase Postgres** database, and the
+tables are created automatically on the first request. Railway or any always-on Node host also works:
+see the end of this file.
 
-You need: the GitHub repository, a Supabase account and a Railway account. It takes about 15 minutes.
+## 1. Supabase database
 
----
-
-## 1. Create the Supabase database
-
-1. Go to <https://supabase.com> → **New project**.
-2. Choose a name (e.g. `growup-ai`) and a strong **database password**. Save the password somewhere private.
-3. Region: **Southeast Asia (Singapore)**, the closest to Bangladesh.
-4. When the project is ready, click **Connect** (top of the dashboard).
-5. Copy the **Session pooler** connection string. It looks like:
-
+1. <https://supabase.com> → **New project**. Choose a strong database password and the **Southeast Asia (Singapore)** region.
+2. **Connect** → copy the **Session pooler** string (port **5432**) and replace `[YOUR-PASSWORD]`:
    ```
-   postgresql://postgres.abcdefghijklmnop:[YOUR-PASSWORD]@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres
+   postgresql://postgres.abcdefghijklmnop:YOUR-PASSWORD@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres
    ```
+   The app refuses the Transaction pooler (port 6543). The Direct connection is IPv6-only, so don't use it either.
 
-   Replace `[YOUR-PASSWORD]` with your database password. This full line is your `DATABASE_URL`.
+The tables go in a private schema, **`growup`**, with row-level security on. Supabase's public REST API therefore
+cannot read them. To view them: Table Editor → schema `growup`. Customer details and messages are encrypted.
 
-   - Use the **Session pooler** (port **5432**). The app refuses the *Transaction pooler* (port 6543).
-   - Don't use the *Direct connection*. It is IPv6-only, and Railway may not reach it.
+## 2. Vercel project
 
-You don't need to create any tables. On first start the app creates them in a private schema called **`growup`**,
-not `public`, with row-level security turned on. Supabase's public REST API therefore cannot read them.
-To look at the data: **Table Editor** → schema selector → `growup`. Customer details and messages are encrypted.
+From the project folder (Vercel CLI):
 
-## 2. Create the Railway service
-
-1. Go to <https://railway.com> → **New Project** → **Deploy from GitHub repo**.
-2. Allow Railway to access GitHub and pick **`rahid-potential/growup-ai-bot`**.
-3. The first deploy will fail with "set ADMIN_EMAIL…" or "DATA_KEY…" messages. That is expected: the variables come next.
-4. Open the service → **Settings** → **Networking** → **Generate Domain**. You get an address like
-   `https://growup-ai-bot-production.up.railway.app`.
-5. **Settings** → **Region**: choose a region close to Singapore (where the database is), for faster replies.
-
-## 3. Add the variables
-
-Service → **Variables** → **Raw Editor**, paste and fill in:
-
-```
-NODE_ENV=production
-DATABASE_URL=postgresql://postgres.xxxx:YOUR-PASSWORD@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres
-DATA_KEY=
-ADMIN_EMAIL=you@example.com
-ADMIN_PASSWORD=
-AI_ENABLED=false
-ANTHROPIC_MODEL=claude-haiku-5-5
-PAYMENT_BKASH_NUMBER=
-PAYMENT_NAGAD_NUMBER=
+```bash
+vercel login
+vercel link --yes --project growup-ai-bot
 ```
 
-- **DATA_KEY**: generate a new one on your computer and paste it:
-  ```
-  node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
-  ```
-  **Back it up privately**, for example in a password manager. If it is lost, the encrypted data in the database can't be read.
-  Don't reuse the key from your local `.env`.
-- **ADMIN_PASSWORD**: 12 or more characters. It's used only once, to create the admin account.
-- **Claude replies (optional):** set `AI_ENABLED=true` and `ANTHROPIC_API_KEY=` (your key from console.anthropic.com).
-- `PORT` is set by Railway automatically. `PUBLIC_URL` is only needed for a custom domain, for example
-  `PUBLIC_URL=https://shop.example.com`.
+Add the variables to the **production** environment (`vercel env add NAME production`; each command asks for the value):
 
-Save. Railway redeploys. In **Deployments → View logs** you should see:
+| Variable | Value |
+|---|---|
+| `NODE_ENV` | `production` |
+| `DATABASE_URL` | the Supabase Session pooler string |
+| `DATABASE_POOL_MAX` | `2`. Each warm function instance keeps at most 2 connections. |
+| `DATA_KEY` | `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. **Back it up privately.** Without it the encrypted data can't be read. |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Create the admin on the first request. Password: 12+ characters. Remove `ADMIN_PASSWORD` afterwards. |
+| `AI_ENABLED`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Optional: Claude replies (`true`, your key, `claude-haiku-5-5`). |
+| `PAYMENT_BKASH_NUMBER`, `PAYMENT_NAGAD_NUMBER` | Optional: merchant numbers on the upgrade form. |
 
+Deploy:
+
+```bash
+vercel deploy --prod
 ```
-Admin account created for you@example.com. You can now remove ADMIN_PASSWORD from the variables.
-GrowUp AI portal listening on port 8080 (https://….up.railway.app), database: postgres
-```
 
-Then **delete the `ADMIN_PASSWORD` variable**. The account is already saved in the database.
+Open `https://<project>.vercel.app`. The site address comes from Vercel's `VERCEL_PROJECT_PRODUCTION_URL`. For a
+custom domain, also set `PUBLIC_URL=https://your-domain`.
+Health check: `https://<project>.vercel.app/healthz` → `{"status":"ok"}`.
 
-## 4. Use it
-
-- Open your Railway address. Sign in with the admin email/password.
-- Sellers click **Start free** to create their own shop account.
-- Health check: `https://<your-domain>/healthz` → `{"status":"ok"}`. Railway also uses this path.
+Notes for Vercel:
+- `vercel.json` runs the function in **Singapore (`sin1`)**, next to the database. Every page and API request goes to
+  the function. Nothing else in the project is published as a file.
+- Only the production address is accepted. Preview deployment URLs answer `Unknown host`.
+- Login rate limits are kept per function instance, so they are weaker than on a single always-on server.
+- Messenger webhook URL: `https://<project>.vercel.app/webhooks/messenger` (see `docs/MESSENGER.md`).
+- Free plans: Vercel Hobby is for non-commercial use. Supabase's free plan pauses an idle project; open the Supabase
+  dashboard to resume it.
 
 ## Updating
 
-Push to GitHub (`git push`). Railway rebuilds and redeploys automatically. The database and its data stay.
-
-## Facebook Messenger (optional)
-
-Webhook URL for the Meta app: `https://<your-domain>/webhooks/messenger`. Add the `MESSENGER_*` variables
-(see `.env.example` and `docs/MESSENGER.md`). `MESSENGER_TENANT_ID` is the seller's shop ID; the admin
-console's seller list shows it.
+Run `vercel deploy --prod` again. If you connect the GitHub repository in the Vercel dashboard, every `git push`
+to `main` deploys instead. The database and its data stay.
 
 ## Problems?
 
-| Log message | Fix |
+| Message (Vercel → Project → Logs) | Fix |
 |---|---|
-| `DATA_KEY must be a base64-encoded random 32-byte key` | Generate DATA_KEY with the command above. Paste it without quotes or spaces. |
-| `DATA_KEY does not match this database` | The database was first started with a different key. Use the original key. |
-| `transaction pooler (port 6543)` | Copy the **Session pooler** string (port 5432) instead. |
-| `password authentication failed` | Wrong database password in DATABASE_URL. Reset it in Supabase → Database settings. |
-| `Set PUBLIC_URL…` | Generate a Railway domain, or set PUBLIC_URL to your https address. |
-| `First start: set ADMIN_EMAIL and ADMIN_PASSWORD` | Add both variables. The password needs 12+ characters. |
-| Page says `Unknown host` | You are using an address other than the generated domain / PUBLIC_URL. |
+| `DATA_KEY must be a base64-encoded random 32-byte key` | Generate DATA_KEY with the command above. Paste it with no quotes or spaces. |
+| `DATA_KEY does not match this database` | The database was first used with another key. Set the original key. |
+| `transaction pooler (port 6543)` | Use the **Session pooler** string (port 5432). |
+| `password authentication failed` | Wrong database password in DATABASE_URL. |
+| `First start: set ADMIN_EMAIL and ADMIN_PASSWORD` | Add both variables, then redeploy. |
+| `Set DATABASE_URL` / `Set PUBLIC_URL` | Add the variable, then redeploy. |
+| Page says `Unknown host` | Open the production address, not a preview URL. |
+| `remaining connection slots` / timeouts | Lower `DATABASE_POOL_MAX` to `1`. |
 
-Notes:
-- Supabase's free plan pauses a project after a period of inactivity. Open the Supabase dashboard to resume it.
-- Railway charges for usage after its trial. Check both providers' current pricing.
-- The connection to Supabase is always encrypted (TLS). To also verify Supabase's certificate, download it
-  (Supabase → Database settings → SSL configuration) and paste its text into `DATABASE_CA_CERT`.
+## Alternative: Railway or another always-on host
+
+`railway.json` is included. Set the same variables (no `DATABASE_POOL_MAX` needed). Railway's domain is
+detected through `RAILWAY_PUBLIC_DOMAIN`. The start command is `npm start`, and the health check path is `/healthz`.

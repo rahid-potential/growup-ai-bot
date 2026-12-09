@@ -1,0 +1,11 @@
+# Never upload local secrets or data
+.env
+.env.*
+!.env.example
+.deploy.env
+.deploy-secrets.txt
+.local-credentials.json
+data/
+node_modules/
+coverage/
+.git/

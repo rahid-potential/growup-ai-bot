@@ -20,6 +20,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
     "@electric-sql/pglite": "0.5.17",
+    "@vercel/functions": "3.11.3",
     "pg": "8.23.1"
   },
   "devDependencies": {

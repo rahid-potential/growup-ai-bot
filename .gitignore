@@ -6,3 +6,6 @@ node_modules/
 *.sqlite-shm
 *.sqlite-wal
 coverage/
+
+# Private deployment details (never commit)
+.deploy.env

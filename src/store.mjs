@@ -4,7 +4,11 @@ import { AppError, createVault, cleanText, hash, newToken, validProduct } from '
 import { DAY_MS, PAID_PLANS, PAYMENT_METHODS, PLAN_DAYS, PLANS, usageMonth } from './plans.mjs';
 
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
-  'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions'];
+  'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
+  'portal_simulator'];
+
+// Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
+const SCHEMA_VERSION = '2';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -94,6 +98,10 @@ const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS portal_sessions (
     id TEXT PRIMARY KEY, email TEXT NOT NULL REFERENCES portal_accounts(email) ON DELETE CASCADE, expires BIGINT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS portal_simulator (
+    sid TEXT PRIMARY KEY REFERENCES portal_sessions(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL, token_enc TEXT NOT NULL, created BIGINT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
   CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
   CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(tenant_id,created_at);
@@ -121,12 +129,20 @@ export async function createStore(database = {}, dataKey) {
   const vault = createVault(dataKey);
   const db = await openDatabase(database);
   try {
-    await db.exec(`CREATE SCHEMA IF NOT EXISTS ${db.schema};`);
-    await db.transaction(async () => {
-      await db.lock('growup-schema');
-      await db.exec(SCHEMA_SQL);
-      await db.exec(LOCKDOWN_SQL);
-    });
+    const schemaVersion = async () => {
+      const exists = await db.one(`SELECT to_regclass('${db.schema}.metadata') AS t`);
+      return exists?.t ? (await db.one("SELECT value FROM metadata WHERE key='schema_version'"))?.value : null;
+    };
+    if (await schemaVersion() !== SCHEMA_VERSION) {
+      await db.exec(`CREATE SCHEMA IF NOT EXISTS ${db.schema};`);
+      await db.transaction(async () => {
+        await db.lock('growup-schema');
+        await db.exec(SCHEMA_SQL);
+        await db.exec(LOCKDOWN_SQL);
+        await db.run(`INSERT INTO metadata(key,value) VALUES('schema_version',?)
+          ON CONFLICT (key) DO UPDATE SET value=excluded.value`, [SCHEMA_VERSION]);
+      });
+    }
     const existingKeyCheck = await db.one('SELECT value FROM metadata WHERE key=?', ['key_check']);
     if (existingKeyCheck) {
       let ok = false;

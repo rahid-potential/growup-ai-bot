@@ -331,6 +331,8 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
   server.maxRequestsPerSocket = 100;
   return {
     server, store,
+    /** Processes queued Messenger events now (serverless hosts call this after responding). */
+    drain: () => drainMessenger(),
     async close() {
       if (closed) return closed;
       closed = (async () => {
