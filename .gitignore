@@ -9,3 +9,6 @@ coverage/
 
 # Private deployment details (never commit)
 .deploy.env
+.deploy-secrets.txt
+.vercel
+.env*

@@ -49,7 +49,7 @@ custom domain, also set `PUBLIC_URL=https://your-domain`.
 Health check: `https://<project>.vercel.app/healthz` → `{"status":"ok"}`.
 
 Notes for Vercel:
-- `vercel.json` runs the function in **Singapore (`sin1`)**, next to the database. Every page and API request goes to
+- `vercel.json` runs the function in **Tokyo (`hnd1`)**, next to this project's Supabase database (change `regions` if your database is elsewhere, e.g. `sin1` for Singapore). Every page and API request goes to
   the function. Nothing else in the project is published as a file.
 - Only the production address is accepted. Preview deployment URLs answer `Unknown host`.
 - Login rate limits are kept per function instance, so they are weaker than on a single always-on server.
