@@ -283,3 +283,37 @@ test('customers never see stock counts, only an out-of-stock label', () => {
   assert.match(tooMany.reply, /smaller quantity/);
   assert.match(step('/buy TSHIRT-BLK-M 1', undefined, { products: [{ ...products[0], stock: 0 }] }).reply, /out of stock/);
 });
+
+test('a product the seller marked unavailable is never sold, even with stock', () => {
+  const off = products.map(p => p.sku === 'TSHIRT-BLK-M' ? { ...p, available: false } : p);
+  const listed = advanceConversation({ text: '/catalog', products: off, tenant });
+  assert.match(listed.reply, /TSHIRT-BLK-M \| Cotton T-shirt \| Black \/ M \| BDT 650\.00 \| Unavailable/);
+  const buy = advanceConversation({ text: '/buy TSHIRT-BLK-M 1', products: off, tenant });
+  assert.equal(buy.state.stage, 'browse');
+  assert.match(buy.reply, /Cotton T-shirt \(TSHIRT-BLK-M\) is not available right now/);
+  // Switched off after the customer reached the review step: nothing is submitted.
+  const draft = reviewedDraft();
+  const confirm = advanceConversation({ text: '/confirm', state: draft.state, products: off, tenant });
+  assert.equal(confirm.action, undefined);
+  assert.equal(confirm.state.stage, 'browse');
+});
+
+test('seller keyword replies win over built-in replies and skip the AI', () => {
+  const rules = [{ keywords: ['return', 'ferot', 'ফেরত'] , reply: 'Returns within 3 days at {shop}.' }, { keywords: ['hello'], reply: 'Hi from the seller!' }];
+  assert.equal(step('can I return this?', undefined, { rules }).reply, 'Returns within 3 days at Demo Shop.');
+  assert.equal(step('ferot deya jabe?', undefined, { rules }).reply, 'Returns within 3 days at Demo Shop.');
+  assert.equal(step('পণ্য ফেরত দেওয়া যাবে?', undefined, { rules }).reply, 'Returns within 3 days at Demo Shop.');
+  assert.equal(step('hello', undefined, { rules }).reply, 'Hi from the seller!');
+  assert.equal(needsAi('can I return this?', undefined, rules), false);
+  assert.equal(needsAi('returning customer discount?', undefined, rules), true, 'a keyword matches whole words only');
+  // Keyword rules never interrupt checkout: a name that contains a keyword is still taken as the name.
+  const name = step('Hello Nila', step('/buy TSHIRT-BLK-M 1').state, { rules });
+  assert.equal(name.state.stage, 'phone');
+});
+
+test('seller-written standard replies replace the defaults per language', () => {
+  const replies = { greeting: { en: 'Welcome to {shop}! Delivery is {delivery_fee}.' }, thanks: { bn: 'অনেক ধন্যবাদ!' } };
+  assert.match(step('hi', undefined, { replies }).reply, /^Welcome to Demo Shop! Delivery is BDT 60\.00\.\n/);
+  assert.match(step('hi', { stage: 'browse', language: 'bn' }, { replies }).reply, /^Demo Shop-এ স্বাগতম!/, 'Bangla keeps the default');
+  assert.equal(step('ধন্যবাদ', undefined, { replies }).reply, 'অনেক ধন্যবাদ!');
+});

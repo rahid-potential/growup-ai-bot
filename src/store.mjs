@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { openDatabase } from './db.mjs';
-import { AppError, createVault, cleanText, hash, newToken, validProduct } from './security.mjs';
+import { AppError, createVault, cleanText, hash, newToken, objectKeys, validProduct } from './security.mjs';
 import { DAY_MS, PAID_PLANS, PAYMENT_METHODS, PLAN_DAYS, PLANS, usageMonth } from './plans.mjs';
 
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
   'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
-  'portal_simulator'];
+  'portal_simulator', 'bot_replies', 'bot_rules'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '2';
+const SCHEMA_VERSION = '3';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -102,6 +102,18 @@ const SCHEMA_SQL = `
     sid TEXT PRIMARY KEY REFERENCES portal_sessions(id) ON DELETE CASCADE,
     conversation_id TEXT NOT NULL, token_enc TEXT NOT NULL, created BIGINT NOT NULL
   );
+  -- v3: seller-controlled availability, product removal, editable bot replies and keyword rules.
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS available BOOLEAN NOT NULL DEFAULT TRUE;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT FALSE;
+  CREATE TABLE IF NOT EXISTS bot_replies (
+    tenant_id TEXT NOT NULL REFERENCES tenants(id), key TEXT NOT NULL, language TEXT NOT NULL CHECK(language IN ('en','bn')),
+    text TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(tenant_id,key,language)
+  );
+  CREATE TABLE IF NOT EXISTS bot_rules (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), keywords TEXT NOT NULL,
+    reply TEXT NOT NULL, created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS bot_rules_tenant ON bot_rules(tenant_id,created_at);
   CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
   CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
   CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(tenant_id,created_at);
@@ -162,9 +174,10 @@ export async function createStore(database = {}, dataKey) {
   const product = row => {
     if (!row) return null;
     const { image_version, ...rest } = row;
-    return { ...rest, keywords: JSON.parse(row.keywords), has_image: Boolean(image_version), image_version: image_version || null };
+    return { ...rest, available: rest.available !== false, keywords: JSON.parse(row.keywords),
+      has_image: Boolean(image_version), image_version: image_version || null };
   };
-  const PRODUCT_COLUMNS = `p.sku,p.name,p.variant,p.price_minor,p.stock,p.keywords,
+  const PRODUCT_COLUMNS = `p.sku,p.name,p.variant,p.price_minor,p.stock,p.keywords,p.available,
     (SELECT updated_at FROM product_images i WHERE i.tenant_id=p.tenant_id AND i.sku=p.sku) AS image_version`;
   const order = row => {
     if (!row) return null;
@@ -200,16 +213,40 @@ export async function createStore(database = {}, dataKey) {
       const p = validProduct(input);
       await db.run(`INSERT INTO products(tenant_id,sku,name,variant,price_minor,stock,keywords) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(tenant_id,sku) DO UPDATE SET name=excluded.name,variant=excluded.variant,
-        price_minor=excluded.price_minor,stock=excluded.stock,keywords=excluded.keywords`,
+        price_minor=excluded.price_minor,stock=excluded.stock,keywords=excluded.keywords,
+        available=CASE WHEN products.deleted THEN TRUE ELSE products.available END, deleted=FALSE`,
       [tenantId, p.sku, p.name, p.variant, p.price_minor, p.stock, JSON.stringify(p.keywords)]);
       await api.audit(tenantId, 'product_saved', p.sku);
       return p;
     },
     async listProducts(tenantId) {
-      return (await db.all(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=? ORDER BY p.sku LIMIT 200`, [tenantId])).map(product);
+      return (await db.all(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=? AND NOT p.deleted ORDER BY p.sku LIMIT 200`, [tenantId])).map(product);
     },
     async getProduct(tenantId, sku) {
-      return product(await db.one(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=? AND p.sku=?`, [tenantId, sku]));
+      return product(await db.one(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=? AND p.sku=? AND NOT p.deleted`, [tenantId, sku]));
+    },
+    /** Available products are offered by the bot; unavailable ones are listed as unavailable even with stock. */
+    async setProductAvailability(tenantId, sku, available) {
+      if (typeof available !== 'boolean') throw new AppError(400, 'available must be true or false');
+      const changed = await db.run('UPDATE products SET available=? WHERE tenant_id=? AND sku=? AND NOT deleted', [available, tenantId, sku]);
+      if (!changed) throw new AppError(404, 'Product not found');
+      await api.audit(tenantId, available ? 'product_available' : 'product_unavailable', sku);
+      return api.getProduct(tenantId, sku);
+    },
+    /**
+     * Removes a product and its picture. Past orders keep a link to their product, so a product
+     * that has orders is hidden from the seller and the bot instead of being erased.
+     */
+    async deleteProduct(tenantId, sku) {
+      return db.transaction(async () => {
+        if (!await api.getProduct(tenantId, sku)) throw new AppError(404, 'Product not found');
+        await db.run('DELETE FROM product_images WHERE tenant_id=? AND sku=?', [tenantId, sku]);
+        const used = await db.one('SELECT 1 AS used FROM orders WHERE tenant_id=? AND sku=? LIMIT 1', [tenantId, sku]);
+        if (used) await db.run('UPDATE products SET deleted=TRUE, available=FALSE WHERE tenant_id=? AND sku=?', [tenantId, sku]);
+        else await db.run('DELETE FROM products WHERE tenant_id=? AND sku=?', [tenantId, sku]);
+        await api.audit(tenantId, 'product_deleted', sku);
+        return { deleted: sku };
+      });
     },
     async setProductImage(tenantId, sku, mime, bytes) {
       if (!await api.getProduct(tenantId, sku)) throw new AppError(404, 'Product not found');
@@ -287,7 +324,7 @@ export async function createStore(database = {}, dataKey) {
     async createOrderRequest(tenantId, conversationId, action) {
       const p = await api.getProduct(tenantId, action.sku), tenant = await api.tenant(tenantId);
       const quantity = action.quantity;
-      if (!p || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 20 || p.stock < quantity) throw new AppError(409, 'Product no longer available');
+      if (!p || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 20 || !p.available || p.stock < quantity) throw new AppError(409, 'Product no longer available');
       if (p.price_minor !== action.unit_price_minor || tenant.delivery_fee_minor !== action.delivery_fee_minor) throw new AppError(409, 'Quote changed; review your order again');
       const customer = action.customer;
       cleanText(customer?.name, 'customer name', 2, 100);
@@ -501,10 +538,69 @@ export async function createStore(database = {}, dataKey) {
     },
     async sellerStats(tenantId) {
       const row = await db.one(`SELECT
-        (SELECT COUNT(*)::int FROM products WHERE tenant_id=?) AS products,
+        (SELECT COUNT(*)::int FROM products WHERE tenant_id=? AND NOT deleted) AS products,
         (SELECT COUNT(*)::int FROM orders WHERE tenant_id=?) AS orders,
         (SELECT COUNT(*)::int FROM conversations WHERE tenant_id=?) AS conversations`, [tenantId, tenantId, tenantId]);
       return { products: row.products, orders: row.orders, conversations: row.conversations };
+    },
+    // ---- Seller-written bot replies ----
+    /** { key: { en, bn } } with only the texts the seller has rewritten. */
+    async botReplies(tenantId) {
+      const out = {};
+      for (const row of await db.all('SELECT key,language,text FROM bot_replies WHERE tenant_id=?', [tenantId])) {
+        (out[row.key] ||= {})[row.language] = row.text;
+      }
+      return out;
+    },
+    /** Saves the seller's wording for one reply; an empty text goes back to the built-in reply. */
+    async setBotReply(tenantId, key, texts, allowedKeys) {
+      if (!allowedKeys.includes(key)) throw new AppError(400, 'Unknown reply');
+      objectKeys(texts, ['en', 'bn']);
+      for (const language of ['en', 'bn']) {
+        const value = texts[language];
+        if (value === undefined) continue;
+        if (typeof value !== 'string') throw new AppError(400, 'Invalid reply text');
+        if (!value.trim()) {
+          await db.run('DELETE FROM bot_replies WHERE tenant_id=? AND key=? AND language=?', [tenantId, key, language]);
+          continue;
+        }
+        const text = cleanText(value, 'reply text', 1, 1000);
+        await db.run(`INSERT INTO bot_replies(tenant_id,key,language,text,updated_at) VALUES(?,?,?,?,?)
+          ON CONFLICT(tenant_id,key,language) DO UPDATE SET text=excluded.text, updated_at=excluded.updated_at`,
+        [tenantId, key, language, text, at()]);
+      }
+      await api.audit(tenantId, 'bot_reply_saved', key);
+      return api.botReplies(tenantId);
+    },
+    // ---- Seller keyword rules: "when a customer writes X, reply Y" ----
+    async botRules(tenantId) {
+      return (await db.all('SELECT id,keywords,reply,created_at FROM bot_rules WHERE tenant_id=? ORDER BY created_at', [tenantId]))
+        .map(row => ({ ...row, keywords: JSON.parse(row.keywords) }));
+    },
+    async saveBotRule(tenantId, input) {
+      objectKeys(input, ['id', 'keywords', 'reply']);
+      if (!Array.isArray(input.keywords) || input.keywords.length < 1 || input.keywords.length > 10) throw new AppError(400, 'Add 1 to 10 keywords');
+      const keywords = [...new Set(input.keywords.map(word => cleanText(word, 'keyword', 1, 60).toLowerCase()))];
+      const reply = cleanText(input.reply, 'reply', 1, 1000);
+      if (input.id !== undefined) {
+        if (typeof input.id !== 'string') throw new AppError(400, 'Invalid rule');
+        const changed = await db.run('UPDATE bot_rules SET keywords=?, reply=? WHERE tenant_id=? AND id=?', [JSON.stringify(keywords), reply, tenantId, input.id]);
+        if (!changed) throw new AppError(404, 'Rule not found');
+        await api.audit(tenantId, 'bot_rule_saved', input.id);
+        return { id: input.id, keywords, reply };
+      }
+      const count = (await db.one('SELECT COUNT(*)::int AS n FROM bot_rules WHERE tenant_id=?', [tenantId])).n;
+      if (count >= 50) throw new AppError(400, 'You can have up to 50 keyword replies');
+      const id = randomUUID();
+      await db.run('INSERT INTO bot_rules(id,tenant_id,keywords,reply,created_at) VALUES(?,?,?,?,?)', [id, tenantId, JSON.stringify(keywords), reply, at()]);
+      await api.audit(tenantId, 'bot_rule_saved', id);
+      return { id, keywords, reply };
+    },
+    async deleteBotRule(tenantId, id) {
+      const changed = await db.run('DELETE FROM bot_rules WHERE tenant_id=? AND id=?', [tenantId, id]);
+      if (!changed) throw new AppError(404, 'Rule not found');
+      await api.audit(tenantId, 'bot_rule_deleted', id);
+      return { deleted: id };
     },
     /** Readiness probe for the hosting platform. */
     async ping() { await db.one('SELECT 1 AS ok'); return true; },

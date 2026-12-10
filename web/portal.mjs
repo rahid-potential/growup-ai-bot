@@ -278,6 +278,14 @@ export async function createPortal(env = process.env, { database } = {}) {
       const [status, result] = await proxy(path, method, body, credential);
       return send(res, status, result);
     }
+    // Product removal/availability and the seller's bot replies and keyword rules.
+    const sellerRoute = (method === 'DELETE' && /^\/api\/(?:products\/[A-Z0-9_-]{1,40}|bot\/rules\/[a-f0-9-]{36})$/.test(path)) ||
+      (method === 'POST' && /^\/api\/products\/[A-Z0-9_-]{1,40}\/availability$/.test(path)) ||
+      ((method === 'GET' || method === 'POST') && /^\/api\/bot\/(?:replies|rules)$/.test(path));
+    if (sellerRoute) {
+      const [status, result] = await proxy(path, method, body, credential);
+      return send(res, status, result);
+    }
     if (/^\/api\/(products(?:\/import)?|orders|conversations|messenger\/(inbox|outbox))(?:\/[a-f0-9-]{36}\/(?:confirm|reject|messages|resume|reply|revoke))?$/.test(path)) {
       const [status, result] = await proxy(path, method, body, credential);
       return send(res, status, result);

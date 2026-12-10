@@ -14,8 +14,8 @@ const daysLeft = ms => Math.max(0, Math.ceil((ms - Date.now()) / 86400000));
 const $ = selector => root.querySelector(selector);
 const $$ = selector => root.querySelectorAll(selector);
 
-async function api(path, body) {
-  const response = await fetch(path, body === undefined ? {} : {
+async function api(path, body, method) {
+  const response = await fetch(path, method === 'DELETE' ? { method } : body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   const json = await response.json().catch(() => ({}));
@@ -63,7 +63,7 @@ const T = {
       ['What happens when my plan ends?', 'Your shop moves to the Free plan. The bot keeps answering from your catalogue; it never goes offline.'],
       ['Is my customers’ data safe?', 'Customer details and messages are stored encrypted, and phone numbers or addresses are never sent to the AI.'],
     ],
-    footer: 'GrowUp AI · University MVP (CSE 3292) · Use fictional data while testing.',
+    footer: year => `Copyright © ${year} GrowUp AI. All rights reserved.`,
   },
   bn: {
     features: 'ফিচার', how: 'যেভাবে কাজ করে', pricing: 'মূল্য', faq: 'প্রশ্নোত্তর', signIn: 'সাইন ইন', startFree: 'ফ্রি শুরু করুন', switchLang: 'English',
@@ -93,7 +93,7 @@ const T = {
       ['প্ল্যান শেষ হলে কী হবে?', 'আপনার দোকান ফ্রি প্ল্যানে চলে যাবে। বট ক্যাটালগ থেকে উত্তর দিতেই থাকবে; বন্ধ হবে না।'],
       ['কাস্টমারের তথ্য কি নিরাপদ?', 'কাস্টমারের তথ্য ও বার্তা এনক্রিপ্ট করে রাখা হয়, আর ফোন নম্বর বা ঠিকানা কখনো AI-তে পাঠানো হয় না।'],
     ],
-    footer: 'GrowUp AI · ইউনিভার্সিটি MVP (CSE 3292) · পরীক্ষার সময় কাল্পনিক তথ্য ব্যবহার করুন।',
+    footer: year => `কপিরাইট © ${year} GrowUp AI. সর্বস্বত্ব সংরক্ষিত।`,
   },
 };
 
@@ -141,7 +141,7 @@ async function landing() {
       <div class="faqlist">${t.faqs.map(([q, a]) => `<details><summary>${e(q)}</summary><p>${e(a)}</p></details>`).join('')}</div>
     </section>
     <section class="section final"><h2>${e(t.heroTitle)}</h2><button class="big" data-auth="register">${e(t.heroCta)}</button></section>
-    <footer class="footer">${e(t.footer)}</footer>
+    <footer class="footer">${e(t.footer(new Date().getFullYear()))}</footer>
   </div>`;
   $('#langswitch').onclick = () => { lang = lang === 'en' ? 'bn' : 'en'; store.set('growup-lang', lang); landing(); };
   $$('[data-auth]').forEach(button => { button.onclick = () => auth(button.dataset.auth === 'register'); });
@@ -201,9 +201,9 @@ function auth(register = false) {
 }
 
 // ---------- seller workspace ----------
-const sellerNav = ['Overview', 'Products', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Channels', 'AI settings', 'Subscription', 'Settings'];
+const sellerNav = ['Overview', 'Products', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Bot replies', 'Channels', 'AI settings', 'Subscription', 'Settings'];
 const adminNav = ['Overview', 'Sellers', 'Payments', 'Settings'];
-const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳' };
+const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳' };
 
 function shell(content) {
   const sub = subscription?.subscription;
@@ -262,9 +262,22 @@ function render() {
       <div id="csvresult"></div><div id="rows"></div></div><div id="editor"></div>`);
     const rows = () => {
       const q = $('#search').value.toLowerCase();
-      $('#rows').innerHTML = table(['', 'Product', 'SKU', 'Variant', 'Price', 'Stock', ''], products.filter(p => JSON.stringify(p).toLowerCase().includes(q)).map(p =>
-        `<tr><td>${thumb(p)}</td><td><strong>${e(p.name)}</strong></td><td>${e(p.sku)}</td><td>${e(p.variant)}</td><td>${money(p.price_minor)}</td><td>${p.stock}</td><td><button class="secondary" data-edit="${e(p.sku)}">Edit</button></td></tr>`));
+      $('#rows').innerHTML = table(['', 'Product', 'SKU', 'Variant', 'Price', 'Stock', 'Status', ''], products.filter(p => JSON.stringify(p).toLowerCase().includes(q)).map(p =>
+        `<tr><td>${thumb(p)}</td><td><strong>${e(p.name)}</strong></td><td>${e(p.sku)}</td><td>${e(p.variant)}</td><td>${money(p.price_minor)}</td><td>${p.stock}</td><td>${status(p.available ? 'available' : 'unavailable')}</td>
+        <td class="actions"><button class="secondary" data-edit="${e(p.sku)}">Edit</button><button class="secondary" data-avail="${e(p.sku)}">${p.available ? 'Mark unavailable' : 'Mark available'}</button><button class="danger" data-delete="${e(p.sku)}">Delete</button></td></tr>`));
       $$('[data-edit]').forEach(b => { b.onclick = () => edit(products.find(p => p.sku === b.dataset.edit)); });
+      $$('[data-avail]').forEach(b => { b.onclick = async () => {
+        const p = products.find(x => x.sku === b.dataset.avail);
+        try {
+          await api(`/api/products/${encodeURIComponent(p.sku)}/availability`, { available: !p.available });
+          await load(); toast(p.available ? `${p.sku} is now unavailable. The bot will tell customers it is not available.` : `${p.sku} is available again`);
+        } catch (err) { toast(err.message); }
+      }; });
+      $$('[data-delete]').forEach(b => { b.onclick = async () => {
+        if (!confirm(`Delete ${b.dataset.delete}? The bot will stop offering it. This cannot be undone.`)) return;
+        try { await api(`/api/products/${encodeURIComponent(b.dataset.delete)}`, undefined, 'DELETE'); $('#editor').innerHTML = ''; await load(); toast('Product deleted'); }
+        catch (err) { toast(err.message); }
+      }; });
     };
     $('#search').oninput = rows;
     $('#add').onclick = () => edit({});
@@ -326,9 +339,58 @@ function render() {
       <p class="muted">Server setup: set AI_ENABLED=true, ANTHROPIC_API_KEY and ANTHROPIC_MODEL (default claude-haiku-5-5) in .env, then restart.</p></div>`);
     return;
   }
+  if (page === 'Bot replies') { botRepliesPage(); return; }
   if (page === 'Subscription') { subscriptionPage(); return; }
   shell(heading('Settings', 'Account and workspace details.') + `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p><p>Role: ${e(user.role)}</p><p class="muted">Sessions expire after eight hours.</p></div>` + accountCards());
   bindAccountForms();
+}
+
+// ---------- bot replies: the seller's wording and keyword rules ----------
+async function botRepliesPage() {
+  let data;
+  try { const [r, k] = await Promise.all([api('/api/bot/replies'), api('/api/bot/rules')]); data = { ...r, rules: k.rules }; }
+  catch (err) { toast(err.message); return; }
+  const { defaults, replies, rules } = data;
+  shell(heading('Bot replies', 'Choose what your bot says. Prices and stock still come from your product list.') +
+    `<div class="card"><div class="row"><h2>Keyword replies</h2><button id="addrule">+ Add keyword reply</button></div>
+      <p class="muted">When a customer's message contains one of the keywords, the bot sends your reply. Keyword replies are checked before every other reply. Write keywords in English, Bangla or Banglish, for example: <em>return, ferot, ফেরত</em>.</p>
+      <div id="ruleeditor"></div>
+      ${table(['Keywords', 'Reply', ''], rules.map(r => `<tr><td>${r.keywords.map(k => `<span class="pill">${e(k)}</span>`).join(' ')}</td><td class="replytext">${e(r.reply)}</td>
+        <td class="actions"><button class="secondary" data-rule="${e(r.id)}">Edit</button><button class="danger" data-delrule="${e(r.id)}">Delete</button></td></tr>`))}</div>
+    <div class="card"><h2>Standard replies</h2>
+      <p class="muted">Rewrite any built-in reply in English and Bangla. Leave a box empty to use the default text shown in it. You can use {shop} for your shop name, {delivery_fee} for your delivery charge and, in the unavailable reply, {product} for the product.</p>
+      ${Object.entries(defaults).map(([key, d]) => `<form class="replyform" data-key="${e(key)}"><h3>${e(d.label)}</h3>
+        <label for="r-${e(key)}-en">English</label><textarea id="r-${e(key)}-en" name="en" rows="3" maxlength="1000" placeholder="${e(d.en)}">${e(replies[key]?.en || '')}</textarea>
+        <label for="r-${e(key)}-bn">বাংলা</label><textarea id="r-${e(key)}-bn" name="bn" rows="3" maxlength="1000" placeholder="${e(d.bn)}">${e(replies[key]?.bn || '')}</textarea>
+        <div class="row"><small class="muted">${replies[key] ? 'Using your text' : 'Using the default text'}</small><button>Save</button></div></form>`).join('')}</div>`);
+
+  const ruleForm = rule => {
+    $('#ruleeditor').innerHTML = `<form id="ruleform" class="card replyform"><h3>${rule.id ? 'Edit' : 'New'} keyword reply</h3>
+      <label for="rk">Keywords (comma separated)</label><input id="rk" name="keywords" required maxlength="700" placeholder="return, ferot, ফেরত" value="${e((rule.keywords || []).join(', '))}">
+      <label for="rr">Bot reply</label><textarea id="rr" name="reply" rows="4" required maxlength="1000" placeholder="You can return an item within 3 days of delivery.">${e(rule.reply || '')}</textarea>
+      <div class="row"><button type="button" class="secondary" id="rulecancel">Cancel</button><button>Save keyword reply</button></div></form>`;
+    $('#rulecancel').onclick = () => { $('#ruleeditor').innerHTML = ''; };
+    $('#ruleform').onsubmit = async ev => {
+      ev.preventDefault();
+      const f = Object.fromEntries(new FormData(ev.target));
+      const keywords = f.keywords.split(',').map(x => x.trim()).filter(Boolean);
+      if (!keywords.length) { toast('Add at least one keyword'); return; }
+      try { await api('/api/bot/rules', { ...(rule.id ? { id: rule.id } : {}), keywords, reply: f.reply }); toast('Keyword reply saved'); botRepliesPage(); }
+      catch (err) { toast(err.message); }
+    };
+    $('#rk').focus();
+  };
+  $('#addrule').onclick = () => ruleForm({});
+  $$('[data-rule]').forEach(b => { b.onclick = () => ruleForm(rules.find(r => r.id === b.dataset.rule)); });
+  $$('[data-delrule]').forEach(b => { b.onclick = async () => {
+    if (!confirm('Delete this keyword reply?')) return;
+    try { await api('/api/bot/rules/' + b.dataset.delrule, undefined, 'DELETE'); toast('Keyword reply deleted'); botRepliesPage(); } catch (err) { toast(err.message); }
+  }; });
+  $$('form[data-key]').forEach(form => { form.onsubmit = async ev => {
+    ev.preventDefault();
+    const f = Object.fromEntries(new FormData(form));
+    try { await api('/api/bot/replies', { key: form.dataset.key, en: f.en, bn: f.bn }); toast('Reply saved'); botRepliesPage(); } catch (err) { toast(err.message); }
+  }; });
 }
 
 // ---------- own account: change password / sign-in email (admin and sellers) ----------

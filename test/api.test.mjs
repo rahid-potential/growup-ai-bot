@@ -642,3 +642,68 @@ test('chat replies list shown products with picture info but no stock count', as
   assert.equal(picture.status, 200, 'a customer can load pictures of their shop');
   assert.equal((await fetch(`http://127.0.0.1:${port}/api/images/TSHIRT-BLK-M`)).status, 401);
 });
+
+test('sellers mark products unavailable and delete them; other sellers are unaffected', async (t) => {
+  const { app, seller, secondSeller, api, conversation, chat, order } = await fixture(t);
+  assert.equal((await api('/api/products/TSHIRT-BLK-M/availability', { body: { available: 'no' } })).status, 400);
+  const off = await api('/api/products/TSHIRT-BLK-M/availability', { body: { available: false } });
+  assert.equal(off.status, 200, JSON.stringify(off.data));
+  assert.equal(off.data.product.available, false);
+  assert.equal(off.data.product.stock, 3, 'stock is kept');
+  const session = await conversation();
+  const buy = await chat(session, '/buy TSHIRT-BLK-M 1');
+  assert.equal(buy.data.state, 'browse');
+  assert.match(buy.data.reply, /not available right now/);
+  assert.equal((await chat(session, '/catalog')).data.products[0].in_stock, false);
+  // The other seller's product with the same SKU is still on sale.
+  assert.equal((await api('/api/products', { token: secondSeller.token })).data.products[0].available, true);
+
+  // A product with no orders is removed; one with past orders is hidden but its orders keep their details.
+  await app.store.upsertProduct(seller.tenant.id, product({ sku: 'CAP-RED', name: 'Red Cap', variant: 'Free size' }));
+  assert.equal((await api('/api/products/CAP-RED', { method: 'DELETE' })).status, 200);
+  assert.equal(await app.store.db.one("SELECT sku FROM products WHERE sku='CAP-RED'"), null);
+  await api('/api/products/TSHIRT-BLK-M/availability', { body: { available: true } });
+  const orderId = await order(await conversation());
+  const removed = await api('/api/products/TSHIRT-BLK-M', { method: 'DELETE' });
+  assert.equal(removed.status, 200, JSON.stringify(removed.data));
+  assert.deepEqual((await api('/api/products')).data.products, []);
+  assert.equal((await api('/api/orders')).data.orders.find(o => o.id === orderId).product_name, 'Cotton T-shirt');
+  assert.match((await chat(await conversation(), '/buy TSHIRT-BLK-M 1')).data.reply, /not in this shop’s catalogue/);
+  assert.equal((await api('/api/products/TSHIRT-BLK-M', { method: 'DELETE' })).status, 404);
+  assert.equal((await api('/api/products', { token: secondSeller.token })).data.products.length, 1);
+  // Adding the same SKU again brings it back as a normal, available product.
+  await api('/api/products', { body: product({ stock: 5 }) });
+  assert.deepEqual((await api('/api/products')).data.products.map(p => [p.sku, p.available, p.stock]), [['TSHIRT-BLK-M', true, 5]]);
+});
+
+test('sellers edit bot replies and keyword replies; each seller has their own', async (t) => {
+  const { api, conversation, chat, secondSeller } = await fixture(t);
+  const defaults = await api('/api/bot/replies');
+  assert.equal(defaults.status, 200);
+  assert.ok(defaults.data.defaults.greeting.en);
+  assert.deepEqual(defaults.data.replies, {});
+  assert.equal((await api('/api/bot/replies', { body: { key: 'nope', en: 'x' } })).status, 400);
+  assert.equal((await api('/api/bot/replies', { body: { key: 'greeting', en: 'Salam! {shop} e apnake swagatam.' } })).status, 200);
+  const rule = await api('/api/bot/rules', { body: { keywords: ['Return', 'ferot'], reply: 'Return within 3 days.' } });
+  assert.equal(rule.status, 200, JSON.stringify(rule.data));
+  assert.deepEqual(rule.data.rule.keywords, ['return', 'ferot']);
+  assert.equal((await api('/api/bot/rules', { body: { keywords: [], reply: 'x' } })).status, 400);
+
+  const session = await conversation();
+  assert.match((await chat(session, 'hi')).data.reply, /^Salam! Demo Clothing e apnake swagatam\.\n/);
+  assert.equal((await chat(session, 'ferot policy ki?')).data.reply, 'Return within 3 days.');
+  // The other seller's bot still uses the defaults.
+  const other = await conversation(secondSeller.token);
+  assert.match((await chat(other, 'hi')).data.reply, /^Hello! Welcome to Separate Demo Shop\./);
+  assert.notEqual((await chat(other, 'ferot policy ki?')).data.reply, 'Return within 3 days.');
+  assert.equal((await api(`/api/bot/rules/${rule.data.rule.id}`, { token: secondSeller.token, method: 'DELETE' })).status, 404);
+
+  const edited = await api('/api/bot/rules', { body: { id: rule.data.rule.id, keywords: ['refund'], reply: 'Refund in 7 days.' } });
+  assert.equal(edited.status, 200);
+  assert.equal((await chat(session, 'refund?')).data.reply, 'Refund in 7 days.');
+  assert.equal((await api(`/api/bot/rules/${rule.data.rule.id}`, { method: 'DELETE' })).status, 200);
+  assert.deepEqual((await api('/api/bot/rules')).data.rules, []);
+  // An empty text goes back to the default reply.
+  await api('/api/bot/replies', { body: { key: 'greeting', en: '' } });
+  assert.match((await chat(session, 'hello')).data.reply, /^Hello! Welcome to Demo Clothing\./);
+});

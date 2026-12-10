@@ -23,15 +23,72 @@ const COD_QUESTION = /^(?:cod|cash on delivery|payment|ক্যাশ অন �
 const isDeliveryQuestion = raw => /(?:delivery|shipping|ডেলিভারি)/iu.test(raw) && /(?:charge|fee|cost|koto|dam|খরচ|চার্জ|কত)/iu.test(raw);
 
 /** True only for free-text questions in the browse stage: the one place Claude may write the reply. */
-export function needsAi(text, state) {
+export function needsAi(text, state, rules = []) {
   const stage = state && STAGES.has(state.stage) ? state.stage : 'browse';
   const raw = String(text ?? '').trim();
-  if (stage !== 'browse' || !raw || raw.startsWith('/')) return false;
+  if (stage !== 'browse' || !raw || raw.startsWith('/') || matchRule(raw, rules)) return false;
   return !GREETING.test(raw) && !ACKNOWLEDGEMENT.test(raw) && !HUMAN_REQUEST.test(raw) &&
     !COD_QUESTION.test(raw) && !isDeliveryQuestion(raw);
 }
 const amount = value => `BDT ${(value / 100).toFixed(2)}`;
 const choose = (language, english, bangla) => language === 'bn' ? bangla : english;
+/** A product the seller marked unavailable is never offered, even when it still has stock. */
+export const isAvailable = product => product?.available !== false;
+
+/**
+ * Bot replies a seller may rewrite from the portal. {shop}, {delivery_fee} and {product}
+ * are filled in by the engine, so prices still come from the database.
+ */
+export const DEFAULT_REPLIES = {
+  greeting: {
+    label: 'Greeting (hi, hello, salam)',
+    en: 'Hello! Welcome to {shop}.',
+    bn: '{shop}-এ স্বাগতম!',
+  },
+  thanks: {
+    label: 'Thank-you reply (thanks, ok, dhonnobad)',
+    en: 'You’re welcome! Ask about any product, send /catalog to see everything, or /human to reach the seller.',
+    bn: 'আপনাকেও ধন্যবাদ! যেকোনো পণ্য সম্পর্কে জিজ্ঞেস করুন, সব পণ্য দেখতে /catalog অথবা বিক্রেতার সাথে কথা বলতে /human লিখুন।',
+  },
+  delivery: {
+    label: 'Delivery charge question',
+    en: 'This shop’s delivery fee is {delivery_fee} per request. It is included in the review before confirmation. Payment is cash on delivery.',
+    bn: 'এই দোকানে প্রতি অনুরোধের ডেলিভারি খরচ {delivery_fee}। নিশ্চিত করার আগে মোট হিসাবে এটি দেখানো হবে। পেমেন্ট ক্যাশ অন ডেলিভারি।',
+  },
+  payment: {
+    label: 'Payment / COD question',
+    en: 'This shop accepts cash-on-delivery order requests only. I do not collect payment or card details.',
+    bn: 'এই দোকান শুধু ক্যাশ অন ডেলিভারি অর্ডারের অনুরোধ নেয়। আমি পেমেন্ট বা কার্ডের তথ্য নিই না।',
+  },
+  human: {
+    label: 'Customer asks for the seller (/human)',
+    en: 'I have passed this conversation to the seller. Automated replies are paused. Your next messages will be saved for the seller to review.',
+    bn: 'কথোপকথনটি বিক্রেতার কাছে দেওয়া হয়েছে। স্বয়ংক্রিয় উত্তর বন্ধ আছে। আপনার পরের বার্তাগুলো বিক্রেতার জন্য রাখা হবে।',
+  },
+  unavailable: {
+    label: 'Product marked unavailable',
+    en: 'Sorry, {product} is not available right now. Send /human to ask the seller when it will be back.',
+    bn: 'দুঃখিত, {product} এখন পাওয়া যাচ্ছে না। কবে পাওয়া যাবে জানতে /human লিখুন।',
+  },
+  not_found: {
+    label: 'Product not found',
+    en: 'Sorry, I could not find that in this shop’s catalogue. Try a product name (for example “black t-shirt”), send /catalog to see everything, or /human to ask the seller.',
+    bn: 'দুঃখিত, দোকানের ক্যাটালগে এটি খুঁজে পাইনি। পণ্যের নাম লিখে খুঁজুন (যেমন “কালো টি-শার্ট”), সব পণ্য দেখতে /catalog অথবা বিক্রেতাকে জিজ্ঞেস করতে /human লিখুন।',
+  },
+};
+
+function fill(template, vars) {
+  return template.replace(/\{(shop|delivery_fee|product)\}/g, (_, name) => vars[name] ?? '');
+}
+
+/** The seller keyword rule whose keyword (a word or phrase) appears in the message, or null. */
+export function matchRule(text, rules) {
+  if (!Array.isArray(rules) || !rules.length) return null;
+  const said = words(text);
+  const contains = phrase => phrase.length > 0 &&
+    said.some((_, start) => phrase.every((word, i) => said[start + i] === word));
+  return rules.find(rule => Array.isArray(rule.keywords) && rule.keywords.some(keyword => contains(words(keyword)))) ?? null;
+}
 
 const COLOURS = [
   ['black', 'kalo', 'কালো'], ['blue', 'nil', 'neel', 'নীল'],
@@ -82,7 +139,8 @@ function listItems(products, language) {
   const lines = products.map(product =>
     // Customers see price and whether an item is available, never the stock count.
     `${product.sku} | ${product.name} | ${product.variant || '-'} | ${amount(product.price_minor)}` +
-    (product.stock > 0 ? '' : ` | ${choose(language, 'Out of stock', 'স্টক শেষ')}`)
+    (!isAvailable(product) ? ` | ${choose(language, 'Unavailable', 'পাওয়া যাচ্ছে না')}`
+      : product.stock > 0 ? '' : ` | ${choose(language, 'Out of stock', 'স্টক শেষ')}`)
   );
   // Leave room for the caller's instructions within Messenger's text-message limit.
   // Keep every displayed product line complete: never clip a SKU, name or variant.
@@ -140,7 +198,7 @@ function freshState(language) {
   return { stage: 'browse', language, unknown_count: 0 };
 }
 
-export function advanceConversation({ text, state, products = [], tenant, orders = [], intent = null }) {
+export function advanceConversation({ text, state, products = [], tenant, orders = [], intent = null, replies = {}, rules = [] }) {
   const current = state && STAGES.has(state.stage) ? structuredClone(state) : freshState('en');
   current.language = current.language === 'bn' ? 'bn' : 'en';
   const raw = String(text ?? '').trim();
@@ -151,6 +209,9 @@ export function advanceConversation({ text, state, products = [], tenant, orders
   if (current.stage === 'browse' && /[\u0980-\u09ff]/u.test(raw)) current.language = 'bn';
   let language = current.language;
   const answer = reply => ({ reply, state: current });
+  const vars = { shop: tenant?.name ?? '', delivery_fee: amount(tenant?.delivery_fee_minor ?? 0) };
+  // The seller's own wording when they saved one for this language, else the built-in text.
+  const say = (key, extra = {}) => fill(replies?.[key]?.[language] || DEFAULT_REPLIES[key][language], { ...vars, ...extra });
 
   if (/^\/lang(?:\s|$)/i.test(command)) {
     const match = /^\/lang\s+(bn|en)$/i.exec(command);
@@ -161,9 +222,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
 
   if (/^\/human$/i.test(command) || HUMAN_REQUEST.test(command)) {
     current.stage = 'human';
-    return answer(choose(language,
-      'I have passed this conversation to the seller. Automated replies are paused. Your next messages will be saved for the seller to review.',
-      'কথোপকথনটি বিক্রেতার কাছে দেওয়া হয়েছে। স্বয়ংক্রিয় উত্তর বন্ধ আছে। আপনার পরের বার্তাগুলো বিক্রেতার জন্য রাখা হবে।'));
+    return answer(say('human'));
   }
   if (/^\/cancel$/i.test(command)) return {
     reply: choose(language, 'The current draft is discarded. Existing submitted requests are unchanged. Use /catalog to continue.', 'বর্তমান খসড়া বাতিল হয়েছে। আগে জমা দেওয়া অনুরোধ অপরিবর্তিত আছে। চালিয়ে যেতে /catalog লিখুন।'),
@@ -187,6 +246,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
       `লিখুন /buy SKU quantity। পরিমাণ 1 থেকে ${MAX_QUANTITY}-এর মধ্যে পূর্ণসংখ্যা হতে হবে। উদাহরণ: /buy TSHIRT-BLK-M 1`));
     const product = products.find(item => item.sku === match[1].toUpperCase());
     if (!product) return answer(choose(language, 'That SKU is not in this shop’s catalogue. Use /catalog to select a listed variant.', 'এই SKU দোকানের ক্যাটালগে নেই। তালিকাভুক্ত ভ্যারিয়েন্ট বাছতে /catalog লিখুন।'));
+    if (!isAvailable(product)) return answer(say('unavailable', { product: `${product.name} (${product.sku})` }));
     if (product.stock < quantity) return answer(choose(language,
       product.stock > 0 ? `Sorry, we do not have ${quantity} of ${product.sku} available right now. Please choose a smaller quantity or send /human to ask the seller.` : `Sorry, ${product.sku} is out of stock right now. Send /human to ask the seller when it will be back.`,
       product.stock > 0 ? `দুঃখিত, এই মুহূর্তে ${product.sku} ${quantity}টি নেই। কম পরিমাণ বাছুন অথবা বিক্রেতাকে জিজ্ঞেস করতে /human লিখুন।` : `দুঃখিত, ${product.sku} এখন স্টকে নেই। কবে আসবে জানতে /human লিখুন।`));
@@ -222,7 +282,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
       'Please provide a delivery address with area and city, using 10–300 characters.', 'এলাকা ও শহরসহ 10–300 অক্ষরের ডেলিভারির ঠিকানা লিখুন।'));
     current.customer.address = raw;
     const product = products.find(item => item.sku === current.cart.sku);
-    if (!product || product.stock < current.cart.quantity) return {
+    if (!product || !isAvailable(product) || product.stock < current.cart.quantity) return {
       reply: choose(language, 'That quantity is no longer available. The draft has been cleared. Please use /catalog or /human.', 'এই পরিমাণ পণ্য এখন আর নেই। খসড়া মুছে দেওয়া হয়েছে। /catalog অথবা /human লিখুন।'),
       state: freshState(language),
     };
@@ -236,7 +296,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
       'Send /confirm to submit the reviewed request, /cancel to discard it, or /human for help.',
       'যাচাই করা অনুরোধ জমা দিতে /confirm, বাতিল করতে /cancel অথবা সাহায্যের জন্য /human লিখুন।'));
     const product = products.find(item => item.sku === current.cart.sku);
-    if (!product || product.stock < current.cart.quantity) return {
+    if (!product || !isAvailable(product) || product.stock < current.cart.quantity) return {
       reply: choose(language, 'That quantity is no longer available. No order request was submitted. Please use /catalog or /human.', 'এই পরিমাণ পণ্য এখন আর নেই। অর্ডারের অনুরোধ জমা হয়নি। /catalog অথবা /human লিখুন।'),
       state: freshState(language),
     };
@@ -256,18 +316,16 @@ export function advanceConversation({ text, state, products = [], tenant, orders
   }
 
   if (raw.startsWith('/')) return answer(choose(language, 'That command is not available here. Use /help for commands.', 'এই কমান্ডটি এখানে নেই। কমান্ড দেখতে /help লিখুন।'));
-  if (GREETING.test(raw)) return answer(
-    choose(language, `Hello! Welcome to ${tenant.name}.\n`, `${tenant.name}-এ স্বাগতম!\n`) + help(language)
-  );
-  if (ACKNOWLEDGEMENT.test(raw)) return answer(choose(language,
-    'You’re welcome! Ask about any product, send /catalog to see everything, or /human to reach the seller.',
-    'আপনাকেও ধন্যবাদ! যেকোনো পণ্য সম্পর্কে জিজ্ঞেস করুন, সব পণ্য দেখতে /catalog অথবা বিক্রেতার সাথে কথা বলতে /human লিখুন।'));
-  if (isDeliveryQuestion(raw)) return answer(choose(language,
-    `This shop’s delivery fee is ${amount(tenant.delivery_fee_minor)} per request. It is included in the review before confirmation. Payment is cash on delivery.`,
-    `এই দোকানে প্রতি অনুরোধের ডেলিভারি খরচ ${amount(tenant.delivery_fee_minor)}। নিশ্চিত করার আগে মোট হিসাবে এটি দেখানো হবে। পেমেন্ট ক্যাশ অন ডেলিভারি।`));
-  if (COD_QUESTION.test(raw)) return answer(choose(language,
-    'This shop accepts cash-on-delivery order requests only. I do not collect payment or card details.',
-    'এই দোকান শুধু ক্যাশ অন ডেলিভারি অর্ডারের অনুরোধ নেয়। আমি পেমেন্ট বা কার্ডের তথ্য নিই না।'));
+  // The seller's keyword rules come before every built-in reply, so the seller decides what is said.
+  const rule = matchRule(raw, rules);
+  if (rule) {
+    current.unknown_count = 0;
+    return answer(fill(rule.reply, vars));
+  }
+  if (GREETING.test(raw)) return answer(`${say('greeting')}\n${help(language)}`);
+  if (ACKNOWLEDGEMENT.test(raw)) return answer(say('thanks'));
+  if (isDeliveryQuestion(raw)) return answer(say('delivery'));
+  if (COD_QUESTION.test(raw)) return answer(say('payment'));
 
   const handoffNotice = choose(language,
     'I have passed the conversation to the seller and paused automated replies.',
@@ -307,9 +365,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
 
   // One unknown message gets a hint; a second one in a row goes to the seller.
   current.unknown_count = (Number.isSafeInteger(current.unknown_count) ? current.unknown_count : 0) + 1;
-  if (current.unknown_count < 2) return answer(choose(language,
-    'Sorry, I could not find that in this shop’s catalogue. Try a product name (for example “black t-shirt”), send /catalog to see everything, or /human to ask the seller.',
-    'দুঃখিত, দোকানের ক্যাটালগে এটি খুঁজে পাইনি। পণ্যের নাম লিখে খুঁজুন (যেমন “কালো টি-শার্ট”), সব পণ্য দেখতে /catalog অথবা বিক্রেতাকে জিজ্ঞেস করতে /human লিখুন।'));
+  if (current.unknown_count < 2) return answer(say('not_found'));
   current.stage = 'human';
   return answer(choose(language,
     'I cannot answer that reliably from the shop’s catalogue. ',

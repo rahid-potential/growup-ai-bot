@@ -17,7 +17,7 @@ Opening the portal shows the public landing page (English/বাংলা switch
 ## Product pictures
 Products → **Edit** → **Product picture**: upload one JPG, PNG or WebP image (max 1 MB) per product, or remove it. The file's real content is checked, so renamed files and SVGs are rejected. Pictures are stored in the local database and appear as thumbnails in the product list and as picture cards under bot replies in the Bot playground. Sending pictures to Messenger needs a public HTTPS image URL and is future work; Messenger replies stay text-only.
 
-Customers never see stock counts. Replies show the price, plus "Out of stock" when an item has none. If a customer asks for more than is available, the bot asks for a smaller quantity without revealing the number. Sellers still see exact stock in the portal.
+Customers never see stock counts. Replies show the price, plus "Out of stock" when an item has none, or "Unavailable" when the seller switched it off. If a customer asks for more than is available, the bot asks for a smaller quantity without revealing the number. Sellers still see exact stock in the portal.
 
 ## Plans and payments
 | Plan | Price | AI replies / month |
@@ -57,6 +57,18 @@ Without a key the bot still works using catalogue rules. To let Claude write rep
 3. Restart `npm run portal`. The AI settings page shows "Enabled" and the model name.
 
 Claude only answers free-text product questions while a customer is browsing. Greetings, commands, delivery/COD questions and the whole checkout never reach it. It replies in the customer's language (English, Bangla or Banglish) and may only pick SKUs from this seller's catalogue. It is told never to write prices or numbers, and any answer containing a digit, currency word or link is discarded. Exact prices and availability are always appended from the database. Phone numbers, emails and address phrases are filtered out before anything is sent. If the API fails, refuses or is slow, the rule-based reply is used and a one-line reason is printed in the terminal.
+
+## Product status and delete
+Products → **Mark unavailable / Mark available** sets the Status column. An unavailable product is shown to customers as "Unavailable" and `/buy` answers that it is not available right now, even when it still has stock; a customer already in checkout cannot submit it. Claude also treats it as not available.
+
+Products → **Delete** (asks for confirmation) removes a product and its picture. If the product already has orders, it is hidden from the seller and the bot instead, so those orders keep their product details. Adding the same SKU again brings it back as an available product.
+
+## Bot replies (seller wording and keyword replies)
+Menu → **Bot replies**.
+- **Keyword replies:** "when a customer's message contains one of these keywords, send this reply", for example keywords `return, ferot, ফেরত` → "You can return an item within 3 days." Keywords match whole words or phrases in English, Bangla or Banglish. They are checked before every other reply and never call the AI, and they do not run during checkout. Up to 50 per seller.
+- **Standard replies:** rewrite the greeting, thank-you, delivery charge, payment/COD, `/human`, product unavailable and product not found replies in English and Bangla. Leave a box empty to use the default. `{shop}`, `{delivery_fee}` and `{product}` are filled in by the bot, so the delivery charge still comes from the database.
+
+Each seller's replies and keyword rules are separate from other sellers'.
 
 ## CSV product import
 Products → **Import CSV**. Columns: `sku,name,variant,price,stock,keywords`. Price is in BDT (`650` or `650.50`); keywords are separated by `;`. Up to 200 rows, 250 KB. Any bad row cancels the whole import and the portal lists each bad row with its line number. Existing SKUs are updated. Example: `docs/sample-products.csv`.

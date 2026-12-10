@@ -198,3 +198,8 @@ details p { color: var(--muted) }
 .grid2 .card { margin: 0 }
 .grid2 form button { margin-top: 14px }
 @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr } }
+.pill-unavailable { background: var(--danger-bg); color: var(--danger-ink) }
+.replyform { display: grid; gap: 8px; padding: 14px 0; border-top: 1px solid var(--line) }
+.replyform h3 { margin: 0 }
+.replytext { white-space: pre-wrap; max-width: 420px }
+textarea { resize: vertical }

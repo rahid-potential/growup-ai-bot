@@ -37,7 +37,7 @@ const SYSTEM_PROMPT = [
   'Write a short, friendly answer (one to three sentences). Never write prices, amounts, quantities, stock counts, phone numbers, links, or any digits:',
   'the system appends exact catalogue lines with prices and availability below your answer.',
   'Put every catalogue SKU that matches the question in "skus" (at most five). Respect an explicitly requested colour and size; if that exact variant is absent, say so and suggest the closest listed items.',
-  'If an item is marked available=false, say it is currently out of stock.',
+  'If an item is marked available=false, say it is currently not available.',
   'Do not promise delivery dates, discounts, payment options, warranties or anything else the catalogue does not state.',
   'Set "handoff" to true when the question cannot be answered from the catalogue (for example warranty, returns, custom orders or complaints); then write a short polite sentence saying the seller will reply.',
   'Ordering is done by the customer sending "/buy SKU quantity"; you cannot place, change or confirm orders.',
@@ -76,7 +76,8 @@ export async function composeReply(text, products, options = {}) {
     sku: String(product.sku), name: String(product.name).slice(0, 100),
     variant: String(product.variant ?? '').slice(0, 100),
     keywords: (Array.isArray(product.keywords) ? product.keywords : []).slice(0, 20).map(value => String(value).slice(0, 60)),
-    available: Number(product.stock) > 0,
+    // Unavailable means out of stock, or switched off by the seller even with stock left.
+    available: Number(product.stock) > 0 && product.available !== false,
   }));
   const allowed = new Set(catalogue.map(product => product.sku));
   const schema = {

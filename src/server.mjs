@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { createStore } from './store.mjs';
 import { databaseConfig, messengerConfig } from './config.mjs';
 import { AppError, cleanText, createLimiter, hash, objectKeys, parseJson, readBody } from './security.mjs';
-import { advanceConversation, needsAi } from './engine.mjs';
+import { advanceConversation, DEFAULT_REPLIES, isAvailable, needsAi } from './engine.mjs';
 import { composeReply, DEFAULT_MODEL } from './intent.mjs';
 import { parseProductCsv } from './csv.mjs';
 import { MAX_IMAGE_REQUEST_BYTES, parseImageDataUrl } from './images.mjs';
@@ -93,10 +93,11 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
       if (cached) return cached;
       conversationLimit(`${tenantId}:${conversationId}`);
       const initial = await store.conversation(tenantId, conversationId);
+      const rules = await store.botRules(tenantId);
       let intent = null;
       // Claude is called only for free-text questions; commands, greetings and checkout stay local.
       // Each plan has a monthly AI-reply quota; when it is used up, catalogue rules answer instead.
-      if (aiReady && needsAi(text, initial.state) && activeAi < 5 && (await store.subscription(tenantId)).ai_remaining > 0) {
+      if (aiReady && needsAi(text, initial.state, rules) && activeAi < 5 && (await store.subscription(tenantId)).ai_remaining > 0) {
         try {
           aiLimit(tenantId);
           activeAi++;
@@ -116,7 +117,8 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
         const { state } = await store.conversation(tenantId, conversationId);
         const catalogue = await store.listProducts(tenantId);
         const result = advanceConversation({ text, state, products: catalogue,
-          tenant: await store.tenant(tenantId), orders: await store.customerOrders(tenantId, conversationId), intent });
+          tenant: await store.tenant(tenantId), orders: await store.customerOrders(tenantId, conversationId), intent,
+          replies: await store.botReplies(tenantId), rules: await store.botRules(tenantId) });
         let orderId;
         if (result.action) {
           if (result.action.type !== 'create_order') throw new Error('Unsupported bot action');
@@ -129,7 +131,7 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
         if (result.reply) await store.addMessage(tenantId, conversationId, 'bot', result.reply);
         // Products listed in this reply, so a chat UI can show their pictures (no stock counts).
         const shown = result.reply ? catalogue.filter(p => result.reply.includes(`${p.sku} | `)).slice(0, 5).map(p => ({
-          sku: p.sku, name: p.name, variant: p.variant, price_minor: p.price_minor, in_stock: p.stock > 0,
+          sku: p.sku, name: p.name, variant: p.variant, price_minor: p.price_minor, in_stock: p.stock > 0 && isAvailable(p),
           has_image: p.has_image, image_version: p.image_version,
         })) : [];
         const response = { reply: result.reply, state: result.state.stage, handoff: result.state.stage === 'human',
@@ -268,6 +270,29 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
           if (req.method === 'POST') return send(res, 201, { product: await store.upsertProduct(owner.id,
             await json(req, ['sku', 'name', 'variant', 'price_minor', 'stock', 'keywords'])) });
         }
+        const productAction = /^\/api\/products\/([A-Z0-9_-]{1,40})(\/availability)?$/.exec(url.pathname);
+        if (productAction) {
+          const [, sku, availability] = productAction;
+          if (!availability && req.method === 'DELETE') return send(res, 200, await store.deleteProduct(owner.id, sku));
+          if (availability && req.method === 'POST') {
+            const body = await json(req, ['available']);
+            return send(res, 200, { product: await store.setProductAvailability(owner.id, sku, body.available) });
+          }
+        }
+        if (url.pathname === '/api/bot/replies') {
+          if (req.method === 'GET') return send(res, 200, { defaults: DEFAULT_REPLIES, replies: await store.botReplies(owner.id) });
+          if (req.method === 'POST') {
+            const body = await json(req, ['key', 'en', 'bn']);
+            const { key, ...texts } = body;
+            return send(res, 200, { replies: await store.setBotReply(owner.id, key, texts, Object.keys(DEFAULT_REPLIES)) });
+          }
+        }
+        if (url.pathname === '/api/bot/rules') {
+          if (req.method === 'GET') return send(res, 200, { rules: await store.botRules(owner.id) });
+          if (req.method === 'POST') return send(res, 200, { rule: await store.saveBotRule(owner.id, await json(req, ['id', 'keywords', 'reply'])) });
+        }
+        const ruleAction = /^\/api\/bot\/rules\/([a-f0-9-]{36})$/.exec(url.pathname);
+        if (ruleAction && req.method === 'DELETE') return send(res, 200, await store.deleteBotRule(owner.id, ruleAction[1]));
         if (url.pathname === '/api/orders' && req.method === 'GET') return send(res, 200, { orders: await store.listOrders(owner.id) });
         if (url.pathname === '/api/conversations') {
           if (req.method === 'GET') return send(res, 200, { conversations: await store.listConversations(owner.id) });
