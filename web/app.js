@@ -22,6 +22,38 @@ async function api(path, body, method) {
   if (!response.ok) throw Object.assign(new Error(json.error || 'Request failed'), { status: response.status, data: json });
   return json;
 }
+// ---------- browser history: each screen has its own address (?view=...) ----------
+const slug = name => name.toLowerCase().replaceAll(' ', '-');
+const viewFromUrl = () => new URLSearchParams(location.search).get('view') || '';
+let replaceNext = true; // the first screen (and redirects) replace the current entry instead of adding one
+/** Records the screen in the address bar; a new address becomes a new Back/Forward step. */
+function remember(view) {
+  const url = view ? `/?view=${encodeURIComponent(view)}` : '/';
+  if (location.pathname + location.search !== url) history[replaceNext ? 'replaceState' : 'pushState'](null, '', url);
+  replaceNext = false;
+}
+const workspacePages = () => (user?.role === 'admin' ? adminNav : sellerNav);
+const pageFromUrl = () => workspacePages().find(name => slug(name) === viewFromUrl()) || 'Overview';
+/** Shows the screen named in the address bar (used on Back/Forward). */
+function showFromUrl() {
+  const view = viewFromUrl();
+  if (!user) {
+    if (view === 'login' || view === 'register') auth(view === 'register');
+    else landing();
+    return;
+  }
+  page = pageFromUrl();
+  render();
+}
+window.addEventListener('popstate', () => {
+  // A same-page anchor (#pricing) only scrolls; it is not a new screen.
+  const view = viewFromUrl();
+  if (view === shownView) return;
+  replaceNext = true;
+  showFromUrl();
+});
+let shownView = null;
+
 function toast(text) {
   const node = document.querySelector('#toast');
   node.textContent = text; node.classList.add('show');
@@ -108,6 +140,7 @@ function planCards(plans, t, buttonFor) {
 }
 
 async function landing() {
+  remember(''); shownView = '';
   const t = T[lang];
   document.documentElement.lang = lang;
   root.innerHTML = `<div class="landing">
@@ -156,6 +189,7 @@ async function landing() {
 
 // ---------- sign in / sign up ----------
 function auth(register = false) {
+  remember(register ? 'register' : 'login'); shownView = register ? 'register' : 'login';
   document.documentElement.lang = 'en';
   root.innerHTML = `<div class="auth">
     <section class="pitch"><div class="brand">GrowUp<b> AI</b></div><h1>Turn conversations into customers.</h1>
@@ -216,13 +250,16 @@ function shell(content) {
     <main><header><strong>${e(user.name)} / ${e(page)}</strong><div class="row"><span class="pill">${e(user.role)}</span><button class="secondary" id="logout">Sign out</button></div></header>
     <section class="content">${content}</section></main></div>`;
   $$('[data-nav]').forEach(button => { button.onclick = () => { page = button.dataset.nav; render(); }; });
+  const active = $('.nav.active'), menu = $('aside');
+  if (active && menu.scrollWidth > menu.clientWidth) menu.scrollLeft = active.offsetLeft - (menu.clientWidth - active.offsetWidth) / 2;
   $('#logout').onclick = async () => {
     await api('/auth/logout', {}).catch(() => {});
     user = null; sim = null; chat = []; subscription = null; landing();
   };
 }
 const heading = (title, text) => `<h1>${title}</h1><p class="muted">${text}</p>`;
-const table = (heads, rows) => `<div class="tablewrap"><table><thead><tr>${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>${rows.length ? '' : '<div class="empty">Nothing here yet.</div>'}</div>`;
+const labelCells = (heads, row) => { let i = 0; return row.replace(/<td\b/g, () => `<td data-label="${heads[i++] ?? ''}"`); };
+const table = (heads, rows) => `<div class="tablewrap"><table><thead><tr>${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r => labelCells(heads, r)).join('')}</tbody></table>${rows.length ? '' : '<div class="empty">Nothing here yet.</div>'}</div>`;
 const metric = (label, value) => `<div class="card"><small>${label}</small><div class="metric">${value}</div></div>`;
 
 async function load() {
@@ -238,6 +275,8 @@ async function load() {
 }
 
 function render() {
+  if (shownView !== slug(page)) window.scrollTo(0, 0); // a new screen starts at the top; a refresh keeps the place
+  remember(slug(page)); shownView = slug(page);
   if (user.role === 'admin') { adminRender(); return; }
   const confirmed = orders.filter(o => o.status === 'confirmed');
   const pending = orders.filter(o => o.status === 'pending_seller_confirmation');
@@ -687,4 +726,4 @@ async function adminPayments() {
   }; });
 }
 
-api('/auth/me').then(u => { user = u; return load(); }).catch(() => landing());
+api('/auth/me').then(u => { user = u; page = pageFromUrl(); return load(); }).catch(() => { user = null; showFromUrl(); });

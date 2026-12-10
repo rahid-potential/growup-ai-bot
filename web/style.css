@@ -203,3 +203,56 @@ details p { color: var(--muted) }
 .replyform h3 { margin: 0 }
 .replytext { white-space: pre-wrap; max-width: 420px }
 textarea { resize: vertical }
+
+/* ---------- phones and small tablets ---------- */
+header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+@media (max-width: 850px) {
+  /* The menu becomes a sticky bar that scrolls sideways. */
+  aside { position: sticky; top: 0; z-index: 3; gap: 4px; scrollbar-width: none }
+  aside::-webkit-scrollbar { display: none }
+  .nav { padding: 8px 12px }
+  header { height: auto; min-height: 56px; padding: 10px 16px; gap: 10px }
+  header .row { flex-wrap: nowrap }
+  .hero { padding: 20px }
+}
+@media (max-width: 640px) {
+  body { font-size: 15px }
+  input, select, textarea { font-size: 16px } /* 16px stops phones from zooming in on a field */
+  h1 { font-size: 24px; letter-spacing: -.5px }
+  .card { padding: 16px; border-radius: 12px }
+  .content { padding: 12px }
+  .formgrid { grid-template-columns: 1fr }
+  .search { max-width: none }
+  .row > .row { width: 100% }
+  .chat { height: 55vh }
+  .bubble { max-width: 92% }
+  #toast { left: 12px; right: 12px; bottom: 12px; max-width: none }
+  header .pill { display: none }
+  .herocopy h1 { letter-spacing: -1px }
+  .lead { font-size: 16px }
+  .section { padding: 40px 16px }
+
+  /* Tables turn into one card per row, each value labelled with its column name. */
+  .tablewrap table, .tablewrap tbody, .tablewrap tr, .tablewrap td { display: block; width: 100% }
+  .tablewrap thead { display: none }
+  .tablewrap tr { border: 1px solid var(--line); border-radius: 12px; padding: 6px 12px; margin-bottom: 10px; background: #fff }
+  .tablewrap td { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; white-space: normal; text-align: right; overflow-wrap: anywhere }
+  .tablewrap td:last-child { border-bottom: 0 }
+  .tablewrap td[data-label]::before { content: attr(data-label); flex: 0 0 auto; text-align: left; font-size: 11px; font-weight: 650; color: #5f7369; text-transform: uppercase; letter-spacing: .5px }
+  .tablewrap td[data-label=""]::before { content: none }
+  .tablewrap td[data-label=""] { justify-content: flex-start; text-align: left }
+  .tablewrap td.actions { display: flex; justify-content: flex-start; flex-wrap: wrap; gap: 6px }
+  .tablewrap td.actions button { margin: 0 }
+  .tablewrap td.actions button { flex: 1 1 auto }
+  .replytext { max-width: none }
+}
+@media (max-width: 520px) {
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 14px 0 }
+  .grid .card { padding: 14px }
+  .metric { font-size: 22px }
+}
+/* Action buttons in a table cell: keep it a real cell so row lines stay aligned. */
+td.actions { display: table-cell }
+td.actions button { margin: 0 6px 4px 0 }
+td.actions button:last-child { margin-right: 0 }
+@media (min-width: 851px) { td, th { padding: 12px 8px } }
