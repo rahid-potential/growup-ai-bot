@@ -8,14 +8,14 @@ import { advanceConversation, DEFAULT_REPLIES, isAvailable, needsAi } from './en
 import { composeReply, DEFAULT_MODEL } from './intent.mjs';
 import { parseProductCsv } from './csv.mjs';
 import { MAX_IMAGE_REQUEST_BYTES, parseImageDataUrl } from './images.mjs';
-import { parseMessengerEvents, sendMessengerReply, verifyMessengerChallenge, verifyMessengerSignature } from './messenger.mjs';
+import { parseMessengerEntries, sendMessengerReply, verifyMessengerChallenge, verifyMessengerSignature } from './messenger.mjs';
 
 /**
  * Builds the core bot API. `database` is { url } for Postgres/Supabase, { dataDir } for an
  * embedded PGlite folder, or {} (default) for a throwaway in-memory database.
  */
 export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEnabled = false,
-  modelKey = '', model = '', aiClient = null, messenger = null, quietErrors = false } = {}) {
+  modelKey = '', model = '', aiClient = null, messenger = null, quietErrors = false, messengerFetch } = {}) {
   model = model || DEFAULT_MODEL;
   const aiReady = Boolean(aiEnabled && (modelKey || aiClient));
   const store = await createStore(database, dataKey);
@@ -23,14 +23,25 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
   const aiLimit = createLimiter(20), conversationLimit = createLimiter(40);
   const locks = new Map();
   let activeAi = 0, draining = false, stopped = false, closed = null;
-  const messengerEnabled = Boolean(messenger?.tenantId && messenger?.appSecret && messenger?.verifyToken && messenger?.pageId);
+  // The webhook needs the platform's Meta app secret and verify token. Sellers connect their own Pages
+  // (stored per seller); an older single Page set in MESSENGER_PAGE_ID / MESSENGER_TENANT_ID still works.
+  const messengerEnabled = Boolean(messenger?.appSecret && messenger?.verifyToken);
+  const legacyPage = messengerEnabled && (messenger.pageId || messenger.tenantId)
+    ? { pageId: messenger.pageId, tenantId: messenger.tenantId, token: messenger.pageToken } : null;
   const liveMessenger = messengerEnabled && messenger.mode === 'live';
-  if (messengerEnabled && (!(await store.tenant(messenger.tenantId)) ||
-      !/^\d{1,64}$/.test(messenger.pageId) || messenger.appSecret.length < 16 || messenger.verifyToken.length < 24)) {
+  if (messengerEnabled && (messenger.appSecret.length < 16 || messenger.verifyToken.length < 24 ||
+      (legacyPage && (!/^\d{1,64}$/.test(legacyPage.pageId || '') || !(await store.tenant(legacyPage.tenantId)))))) {
     await store.close(); throw new Error('Invalid Messenger configuration; check seller, Page, and secrets.');
   }
-  if (liveMessenger && (!messenger.pageToken || !/^v\d{1,3}\.\d{1,2}$/.test(messenger.graphVersion || ''))) {
-    await store.close(); throw new Error('Live Messenger requires a Page token and an explicit supported Graph API version.');
+  if (liveMessenger && (!/^v\d{1,3}\.\d{1,2}$/.test(messenger.graphVersion || '') || (legacyPage && !legacyPage.token))) {
+    await store.close(); throw new Error('Live Messenger requires an explicit supported Graph API version (and a Page token for MESSENGER_PAGE_ID).');
+  }
+  /** Which seller a Page belongs to, and its token. Connected Pages first, then the older single-Page setting. */
+  async function pageOwner(pageId) {
+    const page = await store.messengerPageById(pageId);
+    if (page) return { tenantId: page.tenant_id, token: page.token };
+    if (legacyPage && legacyPage.pageId === pageId) return { tenantId: legacyPage.tenantId, token: legacyPage.token };
+    return null;
   }
   function send(res, status, body, plain = false) {
     res.writeHead(status, {
@@ -147,50 +158,62 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
     if (!messengerEnabled || draining || stopped) return;
     draining = true;
     try {
-      for (let i = 0; i < 50 && !stopped; i++) {
-        const item = await store.nextInbox(messenger.tenantId);
-        if (!item) break;
-        const event = item.event;
-        if (event.timestamp > Date.now() + 300000 || Date.now() - event.timestamp > 86400000) {
-          await store.finishInbox(item.id, 'stale'); continue;
-        }
-        if (await store.isSuspended(messenger.tenantId)) { await store.finishInbox(item.id, 'suspended'); continue; }
-        try {
-          const conversationId = await store.transaction(() => store.messengerConversation(messenger.tenantId, event));
-          const response = await processTurn(messenger.tenantId, conversationId,
-            `meta_${hash(`${event.page_id}:${event.provider_event_id}`)}`, event.text);
-          await store.transaction(async () => {
-            if (response.reply) await store.addOutbox(messenger.tenantId, conversationId, item.id, {
-              recipient_id: event.sender_id, text: response.reply, inbound_timestamp: event.timestamp,
-            }, liveMessenger ? 'pending' : 'preview');
-            await store.finishInbox(item.id);
-          });
-        } catch {
-          // Durable failure visible for review. Never acknowledge an uncommitted order as confirmed.
-          await store.finishInbox(item.id, 'needs_review');
-          await store.audit(messenger.tenantId, 'messenger_inbound_needs_review', item.id);
-        }
-      }
-      if (liveMessenger) {
-        for (let i = 0; i < 50 && !stopped; i++) {
-          const item = await store.nextOutbox(messenger.tenantId);
-          if (!item) break;
-          // Conservative 24-hour subset of current policy; no message tags or ad exceptions.
-          if (Date.now() - item.payload.inbound_timestamp > 86400000) {
-            await store.outboxStatus(item.id, 'expired'); continue;
-          }
-          await store.outboxStatus(item.id, 'sending');
-          try {
-            await sendMessengerReply({ pageId: messenger.pageId, pageToken: messenger.pageToken,
-              graphVersion: messenger.graphVersion, recipientId: item.payload.recipient_id, text: item.payload.text });
-            await store.outboxStatus(item.id, 'sent');
-          } catch {
-            // A network timeout may occur after the platform accepted a message. Do not blindly retry.
-            await store.outboxStatus(item.id, 'needs_review');
-          }
-        }
+      let budget = 50;
+      for (const tenantId of await store.pendingMessengerTenants()) {
+        if (stopped || budget <= 0) break;
+        budget = await drainTenant(tenantId, budget);
       }
     } finally { draining = false; }
+  }
+  async function drainTenant(tenantId, budget) {
+    for (; budget > 0 && !stopped; budget--) {
+      const item = await store.nextInbox(tenantId);
+      if (!item) break;
+      const event = item.event;
+      if (event.timestamp > Date.now() + 300000 || Date.now() - event.timestamp > 86400000) {
+        await store.finishInbox(item.id, 'stale'); continue;
+      }
+      if (await store.isSuspended(tenantId)) { await store.finishInbox(item.id, 'suspended'); continue; }
+      try {
+        const conversationId = await store.transaction(() => store.messengerConversation(tenantId, event));
+        const response = await processTurn(tenantId, conversationId,
+          `meta_${hash(`${event.page_id}:${event.provider_event_id}`)}`, event.text);
+        await store.transaction(async () => {
+          if (response.reply) await store.addOutbox(tenantId, conversationId, item.id, {
+            page_id: event.page_id, recipient_id: event.sender_id, text: response.reply, inbound_timestamp: event.timestamp,
+          }, liveMessenger ? 'pending' : 'preview');
+          await store.finishInbox(item.id);
+        });
+      } catch {
+        // Durable failure visible for review. Never acknowledge an uncommitted order as confirmed.
+        await store.finishInbox(item.id, 'needs_review');
+        await store.audit(tenantId, 'messenger_inbound_needs_review', item.id);
+      }
+    }
+    if (!liveMessenger) return budget;
+    for (; budget > 0 && !stopped; budget--) {
+      const item = await store.nextOutbox(tenantId);
+      if (!item) break;
+      // Conservative 24-hour subset of current policy; no message tags or ad exceptions.
+      if (Date.now() - item.payload.inbound_timestamp > 86400000) {
+        await store.outboxStatus(item.id, 'expired'); continue;
+      }
+      // Reply only through the Page the customer wrote to, and only while it is still this seller's Page.
+      const pageId = item.payload.page_id || legacyPage?.pageId;
+      const owner = pageId ? await pageOwner(pageId) : null;
+      if (!owner || owner.tenantId !== tenantId || !owner.token) { await store.outboxStatus(item.id, 'disconnected'); continue; }
+      await store.outboxStatus(item.id, 'sending');
+      try {
+        await sendMessengerReply({ pageId, pageToken: owner.token,
+          graphVersion: messenger.graphVersion, recipientId: item.payload.recipient_id, text: item.payload.text,
+          ...(messengerFetch ? { fetchImpl: messengerFetch } : {}) });
+        await store.outboxStatus(item.id, 'sent');
+      } catch {
+        // A network timeout may occur after the platform accepted a message. Do not blindly retry.
+        await store.outboxStatus(item.id, 'needs_review');
+      }
+    }
+    return budget;
   }
   const worker = setInterval(() => { drainMessenger().catch(() => {}); }, 1000);
   worker.unref();
@@ -211,9 +234,15 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
           const bytes = await readBody(req, 262144);
           if (!verifyMessengerSignature(bytes, req.headers['x-hub-signature-256'], messenger.appSecret)) throw new AppError(401, 'Invalid webhook signature');
           let events;
-          try { events = parseMessengerEvents(bytes, { pageId: messenger.pageId }); }
+          try { events = parseMessengerEntries(bytes); }
           catch { throw new AppError(400, 'Invalid Messenger event'); }
-          await store.enqueueMessenger(messenger.tenantId, events);
+          // Route each event by its Page. Pages no seller has connected (e.g. just disconnected) are ignored.
+          const byTenant = new Map();
+          for (const event of events) {
+            const owner = await pageOwner(event.page_id);
+            if (owner) byTenant.set(owner.tenantId, [...(byTenant.get(owner.tenantId) || []), event]);
+          }
+          for (const [tenantId, list] of byTenant) await store.enqueueMessenger(tenantId, list);
           send(res, 200, { accepted: true });
           setImmediate(() => { drainMessenger().catch(() => {}); });
           return;

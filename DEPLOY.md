@@ -55,7 +55,7 @@ Notes for Vercel:
   the function. Nothing else in the project is published as a file.
 - Only the production address is accepted. Preview deployment URLs answer `Unknown host`.
 - Login rate limits are kept per function instance, so they are weaker than on a single always-on server.
-- Messenger webhook URL: `https://<project>.vercel.app/webhooks/messenger` (see `docs/MESSENGER.md`).
+- Messenger: set `MESSENGER_APP_ID`, `MESSENGER_APP_SECRET`, `MESSENGER_VERIFY_TOKEN`, `MESSENGER_GRAPH_VERSION` (and `MESSENGER_MODE=live` to send replies). Webhook URL: `https://<project>.vercel.app/webhooks/messenger`; Facebook Login redirect URI: `https://<project>.vercel.app/portal/messenger/callback`. Sellers then connect their own Pages from **Channels**. The admin **Messenger** page shows both addresses. See `docs/MESSENGER.md`.
 - Free plans: Vercel Hobby is for non-commercial use. Supabase's free plan pauses an idle project; open the Supabase
   dashboard to resume it.
 

@@ -122,6 +122,7 @@ The adapter uses the official Anthropic SDK with a 15-second timeout, one retry,
 See [the Messenger setup guide](docs/MESSENGER.md). The package includes:
 
 - GET verification challenge and raw-body signed POST webhook validation.
+- Sellers connect their own Facebook Page from **Channels → Connect Facebook Page** (Facebook Login); Page tokens are stored encrypted, one shop per Page.
 - Exact Page-to-seller binding and Page-scoped customer mapping.
 - Durable encrypted inbox, event deduplication and encrypted reply outbox.
 - Dry-run preview by default; no external sending until explicitly configured for live mode.

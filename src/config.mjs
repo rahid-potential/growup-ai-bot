@@ -17,6 +17,8 @@ export function messengerConfig(env = process.env) {
     tenantId: env.MESSENGER_TENANT_ID, appSecret: env.MESSENGER_APP_SECRET, verifyToken: env.MESSENGER_VERIFY_TOKEN,
     pageId: env.MESSENGER_PAGE_ID, pageToken: env.MESSENGER_PAGE_TOKEN, graphVersion: env.MESSENGER_GRAPH_VERSION,
     mode: env.MESSENGER_MODE || 'dry-run',
+    // Facebook Login, so sellers can connect their own Pages.
+    appId: env.MESSENGER_APP_ID, loginConfigId: env.MESSENGER_LOGIN_CONFIG_ID,
   };
 }
 

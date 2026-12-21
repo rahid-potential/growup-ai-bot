@@ -28,6 +28,28 @@ The intended endpoint is `GET` and `POST /webhooks/messenger`:
 
 A network timeout can happen after Meta accepted an outbound message. The integration makes at most one send attempt and marks failed or uncertain delivery `needs_review`; blindly retrying can produce duplicate replies. This conservative tradeoff can lose a reply, so a seller must inspect and resolve these records. Incoming retries must never create another order. Use `npm run seller -- inbox` (or seller-authenticated `GET /api/messenger/inbox`) to review failed/stale inbound messages. A newly delivered event older than that sender's last accepted timestamp is held for review instead of applied to a later checkout stage. This prototype does not automatically reorder or retry those events. Durable records exist, but this local, single-process prototype is not a production worker/recovery system.
 
+## Sellers connect their own Pages (Facebook Login)
+
+One Meta app belongs to the platform. Each seller connects their own Page from **Channels → Connect Facebook Page**:
+
+1. `POST /portal/messenger/start` (signed-in seller) stores a hashed one-time `state` and a hashed browser nonce for 10 minutes, sets the nonce in a `SameSite=Lax` HttpOnly cookie, and returns the facebook.com login address.
+2. Facebook redirects to `GET /portal/messenger/callback?state&code`. The session cookie is `SameSite=Strict`, so it is not sent here; the state (single use) and the nonce cookie identify the seller. The server exchanges the code for a long-lived user token, reads `me/accounts`, keeps Pages whose role can send messages, and stores them encrypted for 10 minutes. The user token is not stored.
+3. The seller chooses one Page (`POST /portal/messenger/connect`). The server subscribes the Page to the app (`POST /{page-id}/subscribed_apps`, field `messages`) and stores the Page token encrypted in `messenger_pages`. A Page connected to another shop is refused (409).
+4. Webhooks are routed by each entry's Page ID to its seller; Pages nobody has connected are ignored. Replies are sent only with the token of the Page the customer wrote to, and only while that Page still belongs to the same seller (otherwise the reply is marked `disconnected`).
+5. `DELETE /portal/messenger` (seller) or `DELETE /admin/messenger/{tenant-id}` (admin) removes the token and unsubscribes the Page.
+
+The older single-Page settings (`MESSENGER_PAGE_ID`, `MESSENGER_TENANT_ID`, `MESSENGER_PAGE_TOKEN`) still work alongside connected Pages.
+
+### Platform setup (admin, once)
+
+1. At developers.facebook.com create an app (type **Business**). Add the **Messenger** and **Facebook Login** (or Facebook Login for Business) products.
+2. Facebook Login → Settings → **Valid OAuth Redirect URIs**: `https://<your-domain>/portal/messenger/callback`.
+3. Messenger → Webhooks: callback URL `https://<your-domain>/webhooks/messenger`, verify token = `MESSENGER_VERIFY_TOKEN`, subscribe to the `messages` field.
+4. Set in the hosting settings: `MESSENGER_APP_ID`, `MESSENGER_APP_SECRET` (App settings → Basic), `MESSENGER_VERIFY_TOKEN` (random, 24+ characters), `MESSENGER_GRAPH_VERSION` (e.g. `v23.0`), and `MESSENGER_MODE=live` when replies should be sent. With Facebook Login for Business, also `MESSENGER_LOGIN_CONFIG_ID`.
+5. While the app is in development mode, only people with a role on the app (App roles → add as tester) can connect. For everyone else: App Review for `pages_show_list`, `pages_messaging`, `pages_manage_metadata`, plus Business Verification.
+
+The admin **Messenger** page shows both addresses and whether the app settings are complete.
+
 ## Meta setup for an approved test or later pilot
 
 1. Create or select a Meta developer app and a Facebook Page that the seller controls. Add the Messenger use case/product available in the current App Dashboard.

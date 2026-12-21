@@ -10,6 +10,7 @@ import { randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto
 import { createApp } from '../src/server.mjs';
 import { databaseConfig, isProduction, messengerConfig } from '../src/config.mjs';
 import { createVault, hash, readBody, createLimiter } from '../src/security.mjs';
+import { facebookLoginUrl, pagesFromLoginCode, setPageSubscription } from '../src/messenger.mjs';
 import { seedDemoShop } from '../src/demo.mjs';
 import { publicPlans } from '../src/plans.mjs';
 import { MAX_IMAGE_REQUEST_BYTES } from '../src/images.mjs';
@@ -56,7 +57,7 @@ function defaultMailer(env, production) {
   return null;
 }
 
-export async function createPortal(env = process.env, { database, mailer } = {}) {
+export async function createPortal(env = process.env, { database, mailer, graphFetch } = {}) {
   const production = isProduction(env);
   const vault = createVault(env.DATA_KEY);
   const publicOrigin = production ? productionOrigin(env) : null;
@@ -75,6 +76,18 @@ export async function createPortal(env = process.env, { database, mailer } = {})
   await new Promise(resolve => core.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${core.server.address().port}`;
   const store = core.store, db = store.db;
+
+  // ---- Facebook: sellers connect their own Page with Facebook Login ----
+  const fb = messengerConfig(env);
+  const fbFetch = graphFetch || globalThis.fetch;
+  const facebookReady = Boolean(/^\d{1,64}$/.test(fb.appId || '') && fb.appSecret && fb.verifyToken &&
+    /^v\d{1,3}\.\d{1,2}$/.test(fb.graphVersion || ''));
+  const FB_COOKIE = production ? '__Host-growup-fb' : 'growup-fb';
+  const FB_CONNECT_MS = 10 * 60 * 1000;
+  const fbCallback = req => `${production ? publicOrigin : `http://${req.headers.host}`}/portal/messenger/callback`;
+  const fbGraph = { appId: fb.appId, appSecret: fb.appSecret, graphVersion: fb.graphVersion, fetchImpl: fbFetch };
+  const unsubscribe = page => page && setPageSubscription({ ...fbGraph, pageId: page.page_id, pageToken: page.token, subscribe: false })
+    .catch(() => console.error('Could not unsubscribe a Facebook Page (it may already be removed).'));
 
   // Merchant numbers shown to sellers on the payment form.
   const merchantNumber = value => (/^01[3-9]\d{8}$/.test(String(value || '')) ? value : null);
@@ -236,6 +249,16 @@ export async function createPortal(env = process.env, { database, mailer } = {})
       for (const row of rows) if (await store.tenant(row.tenant)) sellers.push(await sellerRow(row));
       return send(res, 200, { sellers });
     }
+    if (path === '/admin/messenger' && method === 'GET') {
+      return send(res, 200, { ...facebookStatus(), pages: await store.listMessengerPages() });
+    }
+    const adminPage = /^\/admin\/messenger\/([a-f0-9-]{36})$/.exec(path);
+    if (adminPage && method === 'DELETE') {
+      const removed = await store.disconnectMessengerPage(adminPage[1], 'admin');
+      if (!removed) fail(404, 'This seller has no connected Page');
+      await unsubscribe(removed);
+      return send(res, 200, { status: 'disconnected' });
+    }
     if (path === '/admin/payment-methods') {
       if (method === 'GET') return send(res, 200, { methods: await store.listPaymentMethods() });
       if (method === 'POST') return send(res, 200, { method: await store.savePaymentMethod(body) });
@@ -281,12 +304,13 @@ export async function createPortal(env = process.env, { database, mailer } = {})
     fail(403, 'Admin route only');
   }
 
-  async function handleSeller(res, a, path, method, body) {
+  async function handleSeller(req, res, a, path, method, body) {
     const subscription = await store.subscription(a.tenant);
     if (subscription.status === 'suspended') fail(403, 'This account is suspended. Contact the platform admin.');
     const credential = vault.open(a.credential, a.email);
 
     if (path === '/portal/health') return send(res, 200, await (await fetch(base + '/health')).json());
+    if (path.startsWith('/portal/messenger')) return await handleSellerMessenger(req, res, a, path, method, body);
     if (path === '/portal/subscription' && method === 'GET') {
       const payments = (await store.listPayments({ tenantId: a.tenant })).map(p => ({ ...p, sender: maskPhone(p.sender) }));
       const methods = (await store.listPaymentMethods({ activeOnly: true })).map(({ active, created_at, ...m }) => m);
@@ -375,6 +399,88 @@ export async function createPortal(env = process.env, { database, mailer } = {})
       throw error;
     }
     return send(res, 200, { name: a.name, role: a.role, email: next });
+  }
+
+  // ---- Facebook Page connection ----
+  function facebookStatus() {
+    return {
+      facebook_ready: facebookReady, mode: fb.mode === 'live' ? 'live' : 'dry-run',
+      webhook_url: `${publicOrigin || `http://localhost:${port}`}/webhooks/messenger`,
+      redirect_url: `${publicOrigin || `http://localhost:${port}`}/portal/messenger/callback`,
+    };
+  }
+  const goChannels = (res, result) => { res.writeHead(303, { Location: `/?view=channels&facebook=${result}`, 'Cache-Control': 'no-store' }); res.end(); };
+  const clearFbCookie = res => res.setHeader('Set-Cookie', `${FB_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${production ? '; Secure' : ''}`);
+
+  async function handleSellerMessenger(req, res, a, path, method, body) {
+    if (path === '/portal/messenger' && method === 'GET') {
+      const page = await store.messengerPage(a.tenant);
+      const pending = await db.one('SELECT pages_enc FROM messenger_connects WHERE tenant_id=? AND pages_enc IS NOT NULL AND expires>?', [a.tenant, Date.now()]);
+      const choices = pending ? vault.open(pending.pages_enc, `messenger-connect:${a.tenant}`).map(p => ({ id: p.id, name: p.name })) : null;
+      const { facebook_ready, mode } = facebookStatus();
+      return send(res, 200, { facebook_ready, mode, page, choices });
+    }
+    if (path === '/portal/messenger/start' && method === 'POST') {
+      if (!facebookReady) fail(503, 'Facebook connection is not set up on this platform yet. Contact the platform admin.');
+      const state = randomHex(), nonce = randomHex();
+      await db.run(`INSERT INTO messenger_connects(tenant_id,state_hash,nonce_hash,expires,pages_enc) VALUES(?,?,?,?,NULL)
+        ON CONFLICT (tenant_id) DO UPDATE SET state_hash=excluded.state_hash, nonce_hash=excluded.nonce_hash, expires=excluded.expires, pages_enc=NULL`,
+      [a.tenant, hash(state), hash(nonce), Date.now() + FB_CONNECT_MS]);
+      // SameSite=Lax: sent when Facebook redirects back (a top-level GET), never on cross-site POSTs.
+      res.setHeader('Set-Cookie', `${FB_COOKIE}=${nonce}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${FB_CONNECT_MS / 1000}${production ? '; Secure' : ''}`);
+      return send(res, 200, { url: facebookLoginUrl({ appId: fb.appId, graphVersion: fb.graphVersion, redirectUri: fbCallback(req), state, configId: fb.loginConfigId }) });
+    }
+    if (path === '/portal/messenger/connect' && method === 'POST') {
+      const pending = await db.one('SELECT pages_enc FROM messenger_connects WHERE tenant_id=? AND pages_enc IS NOT NULL AND expires>?', [a.tenant, Date.now()]);
+      if (!pending) fail(400, 'This Facebook login has expired. Click Connect Facebook Page again.');
+      const chosen = vault.open(pending.pages_enc, `messenger-connect:${a.tenant}`).find(p => p.id === String(body.page_id || ''));
+      if (!chosen) fail(400, 'Choose one of your Pages');
+      const owner = await store.messengerPageById(chosen.id);
+      if (owner && owner.tenant_id !== a.tenant) fail(409, 'This Facebook Page is already connected to another GrowUp AI shop.');
+      try { await setPageSubscription({ ...fbGraph, pageId: chosen.id, pageToken: chosen.token, subscribe: true }); }
+      catch { fail(502, 'Facebook did not accept the connection. Make sure you manage this Page, then try again.'); }
+      const previous = await store.connectMessengerPage(a.tenant, { page_id: chosen.id, page_name: chosen.name, token: chosen.token });
+      await db.run('DELETE FROM messenger_connects WHERE tenant_id=?', [a.tenant]);
+      await unsubscribe(previous);
+      return send(res, 200, { page: await store.messengerPage(a.tenant) });
+    }
+    if (path === '/portal/messenger/cancel' && method === 'POST') {
+      await db.run('DELETE FROM messenger_connects WHERE tenant_id=?', [a.tenant]);
+      return send(res, 200, {});
+    }
+    if (path === '/portal/messenger' && method === 'DELETE') {
+      const removed = await store.disconnectMessengerPage(a.tenant);
+      await unsubscribe(removed);
+      return send(res, 200, { status: removed ? 'disconnected' : 'not_connected' });
+    }
+    fail(404, 'Not found');
+  }
+
+  async function facebookCallback(req, res, url) {
+    clearFbCookie(res);
+    const state = url.searchParams.get('state') || '';
+    const nonce = new RegExp(`(?:^|;\\s*)${FB_COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie || '')?.[1];
+    const row = /^[a-f0-9]{64}$/.test(state) ? await db.one('SELECT * FROM messenger_connects WHERE state_hash=?', [hash(state)]) : null;
+    if (!row || row.pages_enc || Number(row.expires) < Date.now() || !nonce || !sameHex(hash(nonce), row.nonce_hash)) return goChannels(res, 'expired');
+    // The state works once.
+    await db.run('UPDATE messenger_connects SET state_hash=? WHERE tenant_id=?', [`used:${randomHex()}`, row.tenant_id]);
+    if (url.searchParams.get('error') || !url.searchParams.get('code')) {
+      await db.run('DELETE FROM messenger_connects WHERE tenant_id=?', [row.tenant_id]);
+      return goChannels(res, 'cancelled');
+    }
+    let pages;
+    try { pages = await pagesFromLoginCode({ ...fbGraph, redirectUri: fbCallback(req), code: url.searchParams.get('code') }); }
+    catch {
+      await db.run('DELETE FROM messenger_connects WHERE tenant_id=?', [row.tenant_id]);
+      return goChannels(res, 'failed');
+    }
+    if (!pages.length) {
+      await db.run('DELETE FROM messenger_connects WHERE tenant_id=?', [row.tenant_id]);
+      return goChannels(res, 'nopages');
+    }
+    await db.run('UPDATE messenger_connects SET pages_enc=?, expires=? WHERE tenant_id=?',
+      [vault.seal(pages, `messenger-connect:${row.tenant_id}`), Date.now() + FB_CONNECT_MS, row.tenant_id]);
+    return goChannels(res, 'choose');
   }
 
   // ---- Forgot password: 6-digit code by email -> confirm the code -> set a new password ----
@@ -511,6 +617,9 @@ export async function createPortal(env = process.env, { database, mailer } = {})
         if (method !== 'POST') fail(405, 'Method not allowed');
         return await handleAuth(req, res, path, body);
       }
+      // Facebook sends the seller back here. The session cookie (SameSite=Strict) is not sent on this
+      // cross-site redirect, so the login is matched by its one-time state plus a short-lived browser nonce.
+      if (path === '/portal/messenger/callback' && method === 'GET') return await facebookCallback(req, res, url);
       if (path.startsWith('/auth/forgot')) {
         if (method !== 'POST') fail(405, 'Method not allowed');
         return await handleForgot(req, res, path, body);
@@ -525,7 +634,7 @@ export async function createPortal(env = process.env, { database, mailer } = {})
         return send(res, 200, {});
       }
       if (a.role === 'admin') return await handleAdmin(res, path, method, body, url);
-      return await handleSeller(res, a, path, method, body);
+      return await handleSeller(req, res, a, path, method, body);
     } catch (error) {
       if (!error.status) console.error(`Portal error on ${req.method} ${req.url?.split('?')[0]}: ${error.message}`);
       if (!res.headersSent) send(res, error.status || 500, { error: error.status ? error.message : 'Something went wrong. Please try again.' });

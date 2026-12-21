@@ -6,10 +6,11 @@ import { DEFAULT_RULES } from './engine.mjs';
 
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
   'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
-  'portal_simulator', 'bot_replies', 'bot_rules', 'payment_methods', 'password_resets'];
+  'portal_simulator', 'bot_replies', 'bot_rules', 'payment_methods', 'password_resets',
+  'messenger_pages', 'messenger_connects'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '5';
+const SCHEMA_VERSION = '6';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -127,6 +128,16 @@ const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS password_resets (
     email TEXT PRIMARY KEY, code_hash TEXT NOT NULL, code_expires BIGINT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
     token_hash TEXT, token_expires BIGINT, sent_at BIGINT NOT NULL
+  );
+  -- One Facebook Page per seller, and a Page belongs to one seller. The Page token is encrypted.
+  CREATE TABLE IF NOT EXISTS messenger_pages (
+    page_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL UNIQUE REFERENCES tenants(id),
+    page_name TEXT NOT NULL, token_enc TEXT NOT NULL, connected_at TEXT NOT NULL
+  );
+  -- A Facebook login in progress: state and browser nonce (hashed), then the Pages to choose from (encrypted).
+  CREATE TABLE IF NOT EXISTS messenger_connects (
+    tenant_id TEXT PRIMARY KEY REFERENCES tenants(id), state_hash TEXT NOT NULL UNIQUE, nonce_hash TEXT NOT NULL,
+    expires BIGINT NOT NULL, pages_enc TEXT
   );
   CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
   CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
@@ -574,6 +585,48 @@ export async function createStore(database = {}, dataKey) {
       const { sender_enc, ...rest } = row;
       return { ...rest, sender: vault.open(sender_enc, `payment:${row.tenant_id}:${row.id}`) };
     },
+    // ---- Facebook Pages connected by sellers ----
+    /** The seller's connected Page (never the token). */
+    messengerPage: tenantId => db.one('SELECT page_id,page_name,connected_at FROM messenger_pages WHERE tenant_id=?', [tenantId]),
+    /** Page -> seller and decrypted token; used only on the server to route webhooks and send replies. */
+    async messengerPageById(pageId) {
+      const row = await db.one('SELECT * FROM messenger_pages WHERE page_id=?', [pageId]);
+      return row ? { page_id: row.page_id, tenant_id: row.tenant_id, page_name: row.page_name,
+        token: vault.open(row.token_enc, `messenger-page:${row.tenant_id}:${row.page_id}`) } : null;
+    },
+    /** Connects a Page to a seller; returns the seller's previous Page (with token) if it was a different one. */
+    async connectMessengerPage(tenantId, { page_id, page_name, token }) {
+      if (!/^\d{1,64}$/.test(String(page_id)) || typeof token !== 'string' || !token) throw new AppError(400, 'Invalid Page');
+      const name = String(page_name || '').trim().slice(0, 200) || `Page ${page_id}`;
+      return db.transaction(async () => {
+        await db.lock(`messenger-page:${page_id}`);
+        const owner = await db.one('SELECT tenant_id FROM messenger_pages WHERE page_id=?', [page_id]);
+        if (owner && owner.tenant_id !== tenantId) throw new AppError(409, 'This Facebook Page is already connected to another GrowUp AI shop.');
+        const previous = await db.one('SELECT page_id FROM messenger_pages WHERE tenant_id=?', [tenantId]);
+        const old = previous && previous.page_id !== page_id ? await api.messengerPageById(previous.page_id) : null;
+        await db.run('DELETE FROM messenger_pages WHERE tenant_id=?', [tenantId]);
+        await db.run('INSERT INTO messenger_pages(page_id,tenant_id,page_name,token_enc,connected_at) VALUES(?,?,?,?,?)',
+          [page_id, tenantId, name, vault.seal(token, `messenger-page:${tenantId}:${page_id}`), at()]);
+        await api.audit(tenantId, 'messenger_page_connected', page_id);
+        return old;
+      });
+    },
+    /** Removes the seller's Page; returns it (with token) so the caller can unsubscribe it at Facebook. */
+    async disconnectMessengerPage(tenantId, actor = 'seller') {
+      return db.transaction(async () => {
+        const row = await db.one('SELECT page_id FROM messenger_pages WHERE tenant_id=?', [tenantId]);
+        if (!row) return null;
+        const page = await api.messengerPageById(row.page_id);
+        await db.run('DELETE FROM messenger_pages WHERE tenant_id=?', [tenantId]);
+        await api.audit(tenantId, `messenger_page_disconnected_by_${actor}`, row.page_id);
+        return page;
+      });
+    },
+    listMessengerPages: () => db.all(`SELECT m.page_id,m.page_name,m.tenant_id,m.connected_at,t.name AS shop
+      FROM messenger_pages m JOIN tenants t ON t.id=m.tenant_id ORDER BY m.connected_at DESC`),
+    /** Sellers with Messenger work waiting (incoming events or replies to send). */
+    pendingMessengerTenants: async () => (await db.all(`SELECT tenant_id FROM inbox WHERE status='pending'
+      UNION SELECT tenant_id FROM outbox WHERE status='pending' LIMIT 50`)).map(r => r.tenant_id),
     async listPayments({ tenantId = null, status = null } = {}) {
       if (status && !['pending', 'approved', 'rejected'].includes(status)) throw new AppError(400, 'Invalid status');
       const where = [], params = [];

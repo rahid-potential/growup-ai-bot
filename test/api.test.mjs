@@ -384,6 +384,12 @@ test('signed Messenger HTTP intake is isolated, durable and deduplicated across 
   assert.equal((await webhook(event, { signed: false })).status, 401);
   assert.equal((await webhook(event, { signature: `sha256=${'0'.repeat(64)}` })).status, 401);
   assert.deepEqual(await outbox(), []);
+  // A Page no seller has connected is ignored (Meta may still deliver for a just-disconnected Page).
+  const unknownPage = structuredClone(event);
+  unknownPage.entry[0].id = '111111111';
+  unknownPage.entry[0].messaging[0].recipient.id = '111111111';
+  assert.equal((await webhook(unknownPage)).status, 200);
+  // An event whose recipient is not its entry's Page is rejected.
   const misrouted = structuredClone(event);
   misrouted.entry[0].id = '111111111';
   assert.equal((await webhook(misrouted)).status, 400);
@@ -773,4 +779,53 @@ test('upgrading an existing database gives shops without keyword replies the sta
   store = await createStore({ dataDir: dir }, dataKey);
   assert.equal((await store.botRules(empty)).length, 0, 'deleted starter replies do not come back');
   await store.close();
+});
+
+test('sellers connect their own Pages: messages route by Page, replies use that Page token, disconnect stops it', async (t) => {
+  const dataKey = randomBytes(32).toString('base64');
+  const messenger = { appSecret: randomBytes(32).toString('hex'), verifyToken: randomBytes(24).toString('hex'), mode: 'live', graphVersion: 'v23.0' };
+  const sent = [];
+  const messengerFetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    sent.push({ url, token: options.headers.Authorization, to: body.recipient.id });
+    return new Response(JSON.stringify({ recipient_id: body.recipient.id, message_id: `m_out_${sent.length}` }));
+  };
+  const app = await createApp({ dataKey, messenger, messengerFetch });
+  t.after(() => app.close());
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const a = await app.store.createTenant({ name: 'Shop A' }), b = await app.store.createTenant({ name: 'Shop B' });
+  await app.store.upsertProduct(a.tenant.id, product());
+  await app.store.connectMessengerPage(a.tenant.id, { page_id: '700000001', page_name: 'Shop A Page', token: 'page-token-for-shop-a-000000' });
+  await app.store.connectMessengerPage(b.tenant.id, { page_id: '700000002', page_name: 'Shop B Page', token: 'page-token-for-shop-b-000000' });
+  await assert.rejects(() => app.store.connectMessengerPage(b.tenant.id, { page_id: '700000001', page_name: 'x', token: 'page-token-stolen-0000000000' }),
+    { status: 409 }, 'a Page belongs to one shop');
+  assert.equal((await app.store.messengerPage(a.tenant.id)).page_name, 'Shop A Page');
+  assert.equal(JSON.stringify(await app.store.messengerPage(a.tenant.id)).includes('page-token'), false, 'the token is not returned');
+
+  const post = payload => {
+    const raw = JSON.stringify(payload);
+    return fetch(`${base}/webhooks/messenger`, { method: 'POST', body: raw, headers: { 'Content-Type': 'application/json',
+      'X-Hub-Signature-256': `sha256=${createHmac('sha256', messenger.appSecret).update(raw).digest('hex')}` } });
+  };
+  const msg = (pageId, sender, mid, text) => ({ id: pageId, messaging: [{ sender: { id: sender }, recipient: { id: pageId }, timestamp: Date.now(), message: { mid, text } }] });
+  // One webhook can carry several Pages.
+  assert.equal((await post({ object: 'page', entry: [msg('700000001', '900000001', 'm_a_1', '/catalog'), msg('700000002', '900000002', 'm_b_1', 'hello')] })).status, 200);
+  const end = Date.now() + 5000;
+  while (sent.length < 2 && Date.now() < end) { await app.drain(); await new Promise(r => setTimeout(r, 20)); }
+  assert.deepEqual(sent.map(s => [s.url.split('/')[4], s.token, s.to]).sort(), [
+    ['700000001', 'Bearer page-token-for-shop-a-000000', '900000001'],
+    ['700000002', 'Bearer page-token-for-shop-b-000000', '900000002'],
+  ]);
+  assert.equal((await app.store.listInbox(a.tenant.id)).length, 1);
+  assert.equal((await app.store.listInbox(b.tenant.id)).length, 1);
+
+  // After Shop B disconnects, its Page's messages are ignored and nothing is sent with the old token.
+  const removed = await app.store.disconnectMessengerPage(b.tenant.id);
+  assert.equal(removed.token, 'page-token-for-shop-b-000000');
+  assert.equal(await app.store.messengerPage(b.tenant.id), null);
+  assert.equal((await post({ object: 'page', entry: [msg('700000002', '900000002', 'm_b_2', 'hello again')] })).status, 200);
+  await app.drain();
+  assert.equal((await app.store.listInbox(b.tenant.id)).length, 1);
+  assert.equal(sent.length, 2);
 });

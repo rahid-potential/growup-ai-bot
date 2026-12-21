@@ -3,6 +3,8 @@
 const root = document.querySelector('#app');
 let user = null, page = 'Overview', products = [], orders = [], conversations = [], sim = null, chat = [], health = {};
 let subscription = null, plansCache = null, pendingPlan = null, adminTab = 'pending', adminSelected = null;
+// Result of a Facebook login (?facebook=...), read once when the page loads.
+let facebookResult = new URLSearchParams(location.search).get('facebook');
 
 // ---------- helpers ----------
 const e = x => String(x ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -319,8 +321,8 @@ function forgotPassword(prefill = '') {
 
 // ---------- seller workspace ----------
 const sellerNav = ['Overview', 'Products', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Bot replies', 'Channels', 'AI settings', 'Subscription', 'Settings'];
-const adminNav = ['Overview', 'Sellers', 'Payments', 'Payment methods', 'Settings'];
-const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣' };
+const adminNav = ['Overview', 'Sellers', 'Payments', 'Payment methods', 'Messenger', 'Settings'];
+const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉' };
 
 function shell(content) {
   const sub = subscription?.subscription;
@@ -443,15 +445,7 @@ function render() {
     $$('[data-conv]').forEach(b => { b.onclick = () => thread(b.dataset.conv); });
     return;
   }
-  if (page === 'Channels') {
-    shell(heading('Connected channels', 'Manage your Messenger integration.') +
-      `<div class="card"><div class="row"><h2>Facebook Messenger</h2>${status(health.messenger || 'disabled')}</div><p>The local connector uses server-side configuration. Seller OAuth connection is not available in this build.</p><button id="events">View event diagnostics</button><div id="eventslist"></div></div>
-      <div class="card"><h2>Connection checklist</h2><p>1. Create a Meta developer app and test Page.</p><p>2. Put the Page ID, token, app secret and webhook verification token in .env.</p><p>3. Configure HTTPS webhook forwarding as described in docs/MESSENGER.md.</p><p>4. Restart and test with authorised users.</p><small>WhatsApp and Instagram are future channels.</small></div>`);
-    $('#events').onclick = async () => {
-      try { const a = await api('/api/messenger/inbox'), b = await api('/api/messenger/outbox'); $('#eventslist').textContent = `Incoming events: ${a.inbox.length} · Outgoing events: ${b.outbox.length}`; } catch (err) { toast(err.message); }
-    };
-    return;
-  }
+  if (page === 'Channels') { channelsPage().catch(err => toast(err.message)); return; }
   if (page === 'AI settings') {
     const sub = subscription.subscription;
     shell(heading('AI settings', 'The AI provider is configured on the server.') +
@@ -754,6 +748,7 @@ async function adminRender() {
     if (page === 'Sellers') { await adminSellers(); return; }
     if (page === 'Payments') { await adminPayments(); return; }
     if (page === 'Payment methods') { await adminPaymentMethods(); return; }
+    if (page === 'Messenger') { await adminMessenger(); return; }
     const { accounts } = await api('/admin/accounts');
     shell(heading('Settings', 'Your admin account and all portal accounts.') +
       `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p></div>` + accountCards() +
@@ -823,6 +818,91 @@ async function adminPayments() {
     if (decision === 'reject') { reason = prompt('Reason shown to the seller (e.g. "TrxID not found"):'); if (!reason) return; }
     else if (!confirm('Approve this payment? The plan starts immediately.')) return;
     try { await api(`/admin/payments/${id}/${decision}`, { reason }); toast(decision === 'approve' ? 'Payment approved, plan activated' : 'Payment rejected'); adminPayments(); } catch (err) { toast(err.message); }
+  }; });
+}
+
+// ---------- Channels: the seller connects their own Facebook Page ----------
+const FACEBOOK_RESULTS = {
+  cancelled: 'Facebook connection was cancelled.',
+  failed: 'Facebook did not finish the connection. Please try again.',
+  expired: 'That Facebook login expired or was opened in another browser. Click Connect Facebook Page again.',
+  nopages: 'No Page found. Choose at least one Page you manage when Facebook asks, then try again.',
+};
+async function channelsPage() {
+  const fbInfo = await api('/portal/messenger');
+  if (facebookResult && FACEBOOK_RESULTS[facebookResult]) setTimeout(() => toast(FACEBOOK_RESULTS[facebookResult]), 50);
+  facebookResult = null;
+  const modeLine = fbInfo.mode === 'live'
+    ? 'The bot answers your Page messages automatically.'
+    : 'Test mode: the bot prepares replies and you can see them below, but they are not sent to Facebook yet.';
+  let main;
+  if (fbInfo.choices) {
+    main = `<h3>Choose the Page to connect</h3><form id="fbchoose">
+      ${fbInfo.choices.map((p, i) => `<label class="inline pagechoice"><input type="radio" name="page_id" value="${e(p.id)}" ${i === 0 ? 'checked' : ''}> <strong>${e(p.name)}</strong> <small class="muted">ID ${e(p.id)}</small></label>`).join('')}
+      <div class="row"><button id="fbconnect">Connect this Page</button><button type="button" class="secondary" id="fbcancel">Cancel</button></div></form>`;
+  } else if (fbInfo.page) {
+    main = `<dl class="methoddetails"><dt>Page</dt><dd>${e(fbInfo.page.page_name)}</dd><dt>Page ID</dt><dd>${e(fbInfo.page.page_id)}</dd>
+      <dt>Connected</dt><dd>${e(new Date(fbInfo.page.connected_at).toLocaleString('en-GB'))}</dd></dl>
+      <p class="muted">${e(modeLine)}</p>
+      <div class="row"><button class="secondary" id="fbstart">Connect a different Page</button><button class="danger" id="fbdisconnect">Disconnect</button></div>`;
+  } else if (fbInfo.facebook_ready) {
+    main = `<p>Connect your shop's Facebook Page so the bot can answer customers on Messenger.</p>
+      <ol class="steps"><li>Click the button and log in to Facebook.</li><li>Allow GrowUp AI to manage messages for your Page.</li><li>Choose the Page here. Done.</li></ol>
+      <button id="fbstart">Connect Facebook Page</button>
+      <p class="muted small">You must be an admin of the Page. You can disconnect at any time.</p>`;
+  } else {
+    main = `<p class="notice warn">Facebook connection is not set up on this platform yet. The platform admin needs to add the Facebook app settings.</p>
+      <p class="muted">Meanwhile you can try the bot in the Bot playground.</p>`;
+  }
+  shell(heading('Connected channels', 'Connect your Facebook Page so the bot can answer on Messenger.') +
+    `<div class="card"><div class="row"><h2>Facebook Messenger</h2>${status(fbInfo.page ? (fbInfo.mode === 'live' ? 'connected' : 'test_mode') : 'not_connected')}</div>${main}</div>
+    <div class="card"><h2>Is it safe?</h2><ul class="safety">
+      <li>You log in on Facebook's own page. GrowUp AI never sees your Facebook password.</li>
+      <li>GrowUp AI only gets permission to read and answer your Page's messages. You can remove it any time here, or in Facebook settings (Business integrations).</li>
+      <li>The Page access key is stored encrypted on the server and is never shown in the browser.</li>
+      <li>Every message from Facebook is checked with a signature, and each Page can belong to only one shop.</li></ul></div>
+    ${fbInfo.page ? '<div class="card"><h2>Recent activity</h2><button class="secondary" id="events">Show messages and replies</button><div id="eventslist"></div></div>' : ''}
+    <div class="card"><small class="muted">WhatsApp and Instagram are future channels.</small></div>`);
+  const start = async () => {
+    try { const { url } = await api('/portal/messenger/start', {}); location.assign(url); } catch (err) { toast(err.message); }
+  };
+  if ($('#fbstart')) $('#fbstart').onclick = start;
+  if ($('#fbcancel')) $('#fbcancel').onclick = async () => { await api('/portal/messenger/cancel', {}); channelsPage(); };
+  if ($('#fbchoose')) $('#fbchoose').onsubmit = async ev => {
+    ev.preventDefault();
+    $('#fbconnect').disabled = true;
+    try { await api('/portal/messenger/connect', { page_id: new FormData(ev.target).get('page_id') }); toast('Facebook Page connected'); channelsPage(); }
+    catch (err) { toast(err.message); $('#fbconnect').disabled = false; }
+  };
+  if ($('#fbdisconnect')) $('#fbdisconnect').onclick = async () => {
+    if (!confirm(`Disconnect ${fbInfo.page.page_name}? The bot will stop answering this Page's messages.`)) return;
+    try { await api('/portal/messenger', undefined, 'DELETE'); toast('Facebook Page disconnected'); channelsPage(); } catch (err) { toast(err.message); }
+  };
+  if ($('#events')) $('#events').onclick = async () => {
+    try {
+      const [{ inbox }, { outbox }] = await Promise.all([api('/api/messenger/inbox'), api('/api/messenger/outbox')]);
+      $('#eventslist').innerHTML = `<p class="muted">Messages received: ${inbox.length} · Replies: ${outbox.length}</p>` +
+        (inbox.length ? table(['Customer wrote', 'Status'], inbox.slice(0, 10).map(i => `<tr><td>${e(i.event.text)}</td><td>${status(i.status)}</td></tr>`)) : '') +
+        (outbox.length ? table(['Bot reply', 'Status'], outbox.slice(0, 10).map(o => `<tr><td class="replytext">${e(o.text)}</td><td>${status(o.status)}</td></tr>`)) : '');
+    } catch (err) { toast(err.message); }
+  };
+}
+
+async function adminMessenger() {
+  const m = await api('/admin/messenger');
+  shell(heading('Messenger', 'Facebook app settings and the Pages sellers have connected.') +
+    `<div class="card"><div class="row"><h2>Facebook app</h2>${status(m.facebook_ready ? 'ready' : 'not_set_up')}</div>
+      ${m.facebook_ready ? `<p>Sellers can connect their Pages. Mode: <strong>${m.mode === 'live' ? 'live (replies are sent)' : 'test (replies are saved, not sent)'}</strong>.</p>`
+        : '<p class="notice warn">Set MESSENGER_APP_ID, MESSENGER_APP_SECRET, MESSENGER_VERIFY_TOKEN and MESSENGER_GRAPH_VERSION in the hosting settings, then redeploy. See docs/MESSENGER.md.</p>'}
+      <dl class="methoddetails"><dt>Webhook callback URL</dt><dd>${e(m.webhook_url)}</dd><dt>Valid OAuth redirect URI</dt><dd>${e(m.redirect_url)}</dd></dl>
+      <p class="muted">Paste these two addresses into the Meta app dashboard (Messenger webhooks, and Facebook Login settings).</p></div>
+    <div class="card"><h2>Connected Pages</h2>
+      ${table(['Shop', 'Page', 'Page ID', 'Connected', ''], m.pages.map(p => `<tr><td><strong>${e(p.shop)}</strong></td><td>${e(p.page_name)}</td><td>${e(p.page_id)}</td>
+        <td>${e(new Date(p.connected_at).toLocaleDateString('en-GB'))}</td><td class="actions"><button class="danger" data-fbremove="${e(p.tenant_id)}">Disconnect</button></td></tr>`))}</div>`);
+  $$('[data-fbremove]').forEach(b => { b.onclick = async () => {
+    const p = m.pages.find(x => x.tenant_id === b.dataset.fbremove);
+    if (!confirm(`Disconnect ${p.page_name} from ${p.shop}?`)) return;
+    try { await api('/admin/messenger/' + p.tenant_id, undefined, 'DELETE'); toast('Page disconnected'); adminMessenger(); } catch (err) { toast(err.message); }
   }; });
 }
 

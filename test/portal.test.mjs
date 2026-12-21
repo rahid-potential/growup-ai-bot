@@ -7,12 +7,12 @@ import { createPortal } from '../web/portal.mjs';
 const HOST = 'portal-test.example', ORIGIN = `https://${HOST}`;
 
 // Production-mode portal (HTTPS host/origin rules, __Host- cookies) on an in-memory database.
-async function portalFixture(t) {
+async function portalFixture(t, { extraEnv = {}, graphFetch } = {}) {
   const adminPassword = randomBytes(12).toString('base64url');
   const env = { NODE_ENV: 'production', PUBLIC_URL: ORIGIN, DATA_KEY: randomBytes(32).toString('base64'),
-    ADMIN_EMAIL: 'admin@portal-test.example', ADMIN_PASSWORD: adminPassword };
+    ADMIN_EMAIL: 'admin@portal-test.example', ADMIN_PASSWORD: adminPassword, ...extraEnv };
   const mail = []; // emails the portal "sent"
-  const portal = await createPortal(env, { database: {}, mailer: async message => { mail.push(message); } });
+  const portal = await createPortal(env, { database: {}, graphFetch, mailer: async message => { mail.push(message); } });
   const server = createServer(portal.handler);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.close(); await portal.close(); });
@@ -25,12 +25,13 @@ async function portalFixture(t) {
       ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}),
       ...(cookie ? { Cookie: cookie } : {}) } }, res => {
       let text = ''; res.on('data', d => { text += d; });
-      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(text || '{}'), cookie: res.headers['set-cookie']?.[0]?.split(';')[0] }));
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(text || '{}'), cookie: res.headers['set-cookie']?.[0]?.split(';')[0],
+        location: res.headers.location }));
     });
     req.on('error', reject); if (data) req.write(data); req.end();
   });
   const login = (email, password) => call('/auth/login', { body: { email, password } });
-  return { call, login, mail, adminEmail: env.ADMIN_EMAIL, adminPassword };
+  return { call, login, mail, portal, adminEmail: env.ADMIN_EMAIL, adminPassword };
 }
 
 test('signed-in users change their own password; other sessions are signed out', async (t) => {
@@ -145,4 +146,111 @@ test('forgot password: five wrong codes end the code', async (t) => {
   const fifth = await f.call('/auth/forgot/verify', { body: { email: f.adminEmail, code: wrong } });
   assert.match(fifth.json.error, /Too many wrong codes/);
   assert.equal((await f.call('/auth/forgot/verify', { body: { email: f.adminEmail, code } })).status, 400, 'even the right code no longer works');
+});
+
+// A pretend Facebook Graph API: the login code gives two Pages; subscribe/unsubscribe calls are recorded.
+function fakeFacebook() {
+  const calls = [];
+  const fetch = async (url, options) => {
+    const u = new URL(url);
+    calls.push({ path: u.pathname, method: options.method, query: Object.fromEntries(u.searchParams), auth: options.headers.Authorization });
+    if (u.pathname.endsWith('/oauth/access_token')) {
+      if (u.searchParams.get('code') === 'bad-code') return new Response(JSON.stringify({ error: { message: 'Invalid code' } }), { status: 400 });
+      return new Response(JSON.stringify({ access_token: u.searchParams.get('fb_exchange_token') ? 'long-user-token-000000000000' : 'short-user-token-00000000000' }));
+    }
+    if (u.pathname.endsWith('/me/accounts')) return new Response(JSON.stringify({ data: [
+      { id: '800000001', name: 'Rahim Fashion', access_token: 'page-token-rahim-fashion-0000', tasks: ['MESSAGING', 'ANALYZE'] },
+      { id: '800000002', name: 'Rahim Gadgets', access_token: 'page-token-rahim-gadgets-0000', tasks: ['MANAGE'] },
+      { id: '800000003', name: 'Only analytics', access_token: 'page-token-analytics-only-000', tasks: ['ANALYZE'] },
+    ] }));
+    if (u.pathname.endsWith('/subscribed_apps')) return new Response(JSON.stringify({ success: true }));
+    return new Response('{}', { status: 404 });
+  };
+  return { calls, fetch };
+}
+const FB_ENV = { MESSENGER_APP_ID: '1234567890', MESSENGER_APP_SECRET: 'a'.repeat(32), MESSENGER_VERIFY_TOKEN: 'v'.repeat(32), MESSENGER_GRAPH_VERSION: 'v23.0' };
+
+test('Facebook Page connection: login, choose a Page, one shop per Page, disconnect', async (t) => {
+  const facebook = fakeFacebook();
+  const f = await portalFixture(t, { extraEnv: FB_ENV, graphFetch: facebook.fetch });
+  const seller = (await f.call('/auth/register', { body: { name: 'Rahim Shop', email: 'rahim@shop.example', password: 'seller-password-1' } })).cookie;
+  const other = (await f.call('/auth/register', { body: { name: 'Other Shop', email: 'other@shop.example', password: 'seller-password-2' } })).cookie;
+  assert.deepEqual((await f.call('/portal/messenger', { cookie: seller })).json, { facebook_ready: true, mode: 'dry-run', page: null, choices: null });
+
+  // Start: a Facebook login address with our callback and a one-time state, plus a browser nonce cookie.
+  const start = await f.call('/portal/messenger/start', { cookie: seller, body: {} });
+  assert.equal(start.status, 200);
+  const login = new URL(start.json.url);
+  assert.equal(login.origin, 'https://www.facebook.com');
+  assert.equal(login.searchParams.get('redirect_uri'), `${ORIGIN}/portal/messenger/callback`);
+  assert.equal(login.searchParams.get('client_id'), '1234567890');
+  assert.match(login.searchParams.get('scope'), /pages_messaging/);
+  const state = login.searchParams.get('state');
+  const nonce = start.cookie;
+  assert.match(nonce, /^__Host-growup-fb=[a-f0-9]{64}$/);
+
+  // Facebook sends the browser back (no session cookie: SameSite=Strict). Without the nonce (another browser) it fails.
+  const noNonce = await f.call(`/portal/messenger/callback?state=${state}&code=good-code`);
+  assert.equal(noNonce.status, 303);
+  assert.equal(noNonce.location, '/?view=channels&facebook=expired');
+  const back = await f.call(`/portal/messenger/callback?state=${state}&code=good-code`, { cookie: nonce });
+  assert.equal(back.location, '/?view=channels&facebook=choose');
+  assert.equal((await f.call(`/portal/messenger/callback?state=${state}&code=good-code`, { cookie: nonce })).location, '/?view=channels&facebook=expired', 'state works once');
+  assert.ok(facebook.calls.some(c => c.query.client_secret === 'a'.repeat(32) && c.query.code === 'good-code'), 'code exchanged on the server');
+
+  // The seller sees only Pages that can send messages, and never a token.
+  const choosing = (await f.call('/portal/messenger', { cookie: seller })).json;
+  assert.deepEqual(choosing.choices, [{ id: '800000001', name: 'Rahim Fashion' }, { id: '800000002', name: 'Rahim Gadgets' }]);
+  assert.equal(JSON.stringify(choosing).includes('token'), false);
+  assert.equal((await f.call('/portal/messenger/connect', { cookie: seller, body: { page_id: '800000003' } })).status, 400);
+  assert.equal((await f.call('/portal/messenger/connect', { cookie: other, body: { page_id: '800000001' } })).status, 400, 'another shop cannot use this login');
+  const connected = await f.call('/portal/messenger/connect', { cookie: seller, body: { page_id: '800000001' } });
+  assert.equal(connected.status, 200, JSON.stringify(connected.json));
+  assert.equal(connected.json.page.page_name, 'Rahim Fashion');
+  const subscribe = facebook.calls.find(c => c.path === '/v23.0/800000001/subscribed_apps' && c.method === 'POST');
+  assert.equal(subscribe.auth, 'Bearer page-token-rahim-fashion-0000');
+  assert.equal(subscribe.query.subscribed_fields, 'messages');
+  assert.match(subscribe.query.appsecret_proof, /^[a-f0-9]{64}$/);
+  const now = (await f.call('/portal/messenger', { cookie: seller })).json;
+  assert.equal(now.page.page_id, '800000001');
+  assert.equal(now.choices, null);
+  assert.equal(JSON.stringify(now).includes('token'), false);
+  // The stored token is encrypted.
+  const row = await f.portal.core.store.db.one("SELECT token_enc FROM messenger_pages WHERE page_id='800000001'");
+  assert.equal(row.token_enc.includes('page-token'), false);
+
+  // The other shop logs in with the same Facebook account and tries to take the Page: refused.
+  const start2 = await f.call('/portal/messenger/start', { cookie: other, body: {} });
+  const state2 = new URL(start2.json.url).searchParams.get('state');
+  await f.call(`/portal/messenger/callback?state=${state2}&code=good-code`, { cookie: start2.cookie });
+  assert.equal((await f.call('/portal/messenger/connect', { cookie: other, body: { page_id: '800000001' } })).status, 409);
+
+  // The admin sees connected Pages; the seller disconnects (unsubscribed at Facebook).
+  const admin = (await f.login(f.adminEmail, f.adminPassword)).cookie;
+  const adminView = (await f.call('/admin/messenger', { cookie: admin })).json;
+  assert.equal(adminView.webhook_url, `${ORIGIN}/webhooks/messenger`);
+  assert.deepEqual(adminView.pages.map(p => [p.shop, p.page_name]), [['Rahim Shop', 'Rahim Fashion']]);
+  assert.equal(JSON.stringify(adminView).includes('token_enc'), false);
+  assert.equal((await f.call('/portal/messenger', { cookie: seller, method: 'DELETE' })).status, 200);
+  assert.ok(facebook.calls.some(c => c.path === '/v23.0/800000001/subscribed_apps' && c.method === 'DELETE'));
+  assert.equal((await f.call('/portal/messenger', { cookie: seller })).json.page, null);
+});
+
+test('Facebook connection: cancelled or failed logins, and a platform without the Facebook app', async (t) => {
+  const facebook = fakeFacebook();
+  const f = await portalFixture(t, { extraEnv: FB_ENV, graphFetch: facebook.fetch });
+  const seller = (await f.call('/auth/register', { body: { name: 'Cancel Shop', email: 'cancel@shop.example', password: 'seller-password-1' } })).cookie;
+  let s = await f.call('/portal/messenger/start', { cookie: seller, body: {} });
+  let state = new URL(s.json.url).searchParams.get('state');
+  assert.equal((await f.call(`/portal/messenger/callback?state=${state}&error=access_denied`, { cookie: s.cookie })).location, '/?view=channels&facebook=cancelled');
+  s = await f.call('/portal/messenger/start', { cookie: seller, body: {} });
+  state = new URL(s.json.url).searchParams.get('state');
+  assert.equal((await f.call(`/portal/messenger/callback?state=${state}&code=bad-code`, { cookie: s.cookie })).location, '/?view=channels&facebook=failed');
+  assert.equal((await f.call('/portal/messenger/callback?state=' + 'f'.repeat(64) + '&code=x', { cookie: s.cookie })).location, '/?view=channels&facebook=expired');
+  assert.equal((await f.call('/portal/messenger/connect', { cookie: seller, body: { page_id: '800000001' } })).status, 400);
+
+  const plain = await portalFixture(t);
+  const seller2 = (await plain.call('/auth/register', { body: { name: 'No FB Shop', email: 'nofb@shop.example', password: 'seller-password-1' } })).cookie;
+  assert.equal((await plain.call('/portal/messenger', { cookie: seller2 })).json.facebook_ready, false);
+  assert.equal((await plain.call('/portal/messenger/start', { cookie: seller2, body: {} })).status, 503);
 });

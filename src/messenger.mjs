@@ -57,16 +57,30 @@ export function verifyMessengerChallenge(url, verifyToken) {
  * Reject the whole payload on malformed or misrouted input: never process a prefix.
  */
 export function parseMessengerEvents(rawBody, { pageId } = {}) {
+  if (!isNumericId(pageId)) throw new Error('Invalid Messenger event');
+  return parseEvents(rawBody, pageId);
+}
+
+/**
+ * Normalize text events for every Page in the payload (one app serves many sellers' Pages).
+ * Each event carries its own entry's page_id; the caller maps page_id to a seller and
+ * ignores Pages that are not connected. Same fail-closed rules as parseMessengerEvents.
+ */
+export function parseMessengerEntries(rawBody) {
+  return parseEvents(rawBody, null);
+}
+
+function parseEvents(rawBody, onlyPageId) {
   try {
-    if (!Buffer.isBuffer(rawBody) || rawBody.length < 1 || rawBody.length > MAX_BODY_BYTES ||
-        !isNumericId(pageId)) throw new Error();
+    if (!Buffer.isBuffer(rawBody) || rawBody.length < 1 || rawBody.length > MAX_BODY_BYTES) throw new Error();
     const body = JSON.parse(rawBody.toString('utf8'));
     if (!isRecord(body) || body.object !== 'page' || !Array.isArray(body.entry) ||
         body.entry.length > MAX_EVENTS) throw new Error();
     const parsed = [];
     let count = 0;
     for (const entry of body.entry) {
-      if (!isRecord(entry) || entry.id !== pageId) throw new Error();
+      if (!isRecord(entry) || !isNumericId(entry.id) || (onlyPageId !== null && entry.id !== onlyPageId)) throw new Error();
+      const pageId = entry.id;
       if (!hasOwn(entry, 'messaging')) continue;
       if (!Array.isArray(entry.messaging)) throw new Error();
       count += entry.messaging.length;
@@ -144,4 +158,80 @@ export async function sendMessengerReply({
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// ---------------- Facebook Login: a seller connects their own Page ----------------
+
+const GRAPH_TIMEOUT_MS = 10000;
+const PAGE_TOKEN = /^[\x21-\x7e]{20,8192}$/;
+// Page roles that may send messages for the Page.
+const MESSAGING_TASKS = ['MESSAGING', 'MODERATE', 'MANAGE'];
+export const LOGIN_SCOPES = ['pages_show_list', 'pages_messaging', 'pages_manage_metadata'];
+
+const appSecretProof = (token, appSecret) => createHmac('sha256', appSecret).update(token).digest('hex');
+
+/** The Facebook dialog where the seller logs in and chooses which Pages to share. */
+export function facebookLoginUrl({ appId, graphVersion, redirectUri, state, configId }) {
+  if (!isNumericId(appId) || !GRAPH_VERSION.test(graphVersion || '') || !/^[a-f0-9]{64}$/.test(state)) throw new Error('Invalid Facebook login settings');
+  const params = new URLSearchParams({ client_id: appId, redirect_uri: redirectUri, state, response_type: 'code' });
+  // Facebook Login for Business uses a configuration ID; classic Facebook Login uses scopes.
+  if (configId) params.set('config_id', configId);
+  else params.set('scope', LOGIN_SCOPES.join(','));
+  return `https://www.facebook.com/${graphVersion}/dialog/oauth?${params}`;
+}
+
+/** One Graph API call to the fixed origin. Errors never carry tokens, URLs or response bodies. */
+async function graph(fetchImpl, graphVersion, path, { method = 'GET', query = {}, token } = {}) {
+  let timeout;
+  try {
+    if (!GRAPH_VERSION.test(graphVersion || '') || typeof fetchImpl !== 'function') throw new Error();
+    const controller = new AbortController();
+    timeout = setTimeout(() => controller.abort(), GRAPH_TIMEOUT_MS);
+    timeout.unref?.();
+    const response = await fetchImpl(`https://graph.facebook.com/${graphVersion}/${path}?${new URLSearchParams(query)}`, {
+      method, headers: token ? { Authorization: `Bearer ${token}` } : {},
+      redirect: 'error', credentials: 'omit', cache: 'no-store', signal: controller.signal,
+    });
+    const raw = await response.text();
+    if (!response.ok || raw.length > 262144) throw new Error();
+    const result = JSON.parse(raw);
+    if (!isRecord(result) || hasOwn(result, 'error')) throw new Error();
+    return result;
+  } catch {
+    throw new Error('Facebook request failed');
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Turns the login code into the seller's Pages that can send messages, each with a long-lived Page token.
+ * The user token is used only here and never stored.
+ */
+export async function pagesFromLoginCode({ appId, appSecret, graphVersion, redirectUri, code, fetchImpl = globalThis.fetch }) {
+  if (typeof code !== 'string' || !/^[\x21-\x7e]{1,2048}$/.test(code)) throw new Error('Facebook request failed');
+  const short = await graph(fetchImpl, graphVersion, 'oauth/access_token',
+    { query: { client_id: appId, client_secret: appSecret, redirect_uri: redirectUri, code } });
+  if (typeof short.access_token !== 'string' || !PAGE_TOKEN.test(short.access_token)) throw new Error('Facebook request failed');
+  // A long-lived user token gives Page tokens that do not expire.
+  const long = await graph(fetchImpl, graphVersion, 'oauth/access_token',
+    { query: { grant_type: 'fb_exchange_token', client_id: appId, client_secret: appSecret, fb_exchange_token: short.access_token } });
+  const userToken = typeof long.access_token === 'string' && PAGE_TOKEN.test(long.access_token) ? long.access_token : short.access_token;
+  const accounts = await graph(fetchImpl, graphVersion, 'me/accounts', {
+    token: userToken, query: { fields: 'id,name,access_token,tasks', limit: '100', appsecret_proof: appSecretProof(userToken, appSecret) },
+  });
+  if (!Array.isArray(accounts.data)) throw new Error('Facebook request failed');
+  return accounts.data
+    .filter(p => isRecord(p) && isNumericId(p.id) && typeof p.access_token === 'string' && PAGE_TOKEN.test(p.access_token) &&
+      (!Array.isArray(p.tasks) || p.tasks.some(task => MESSAGING_TASKS.includes(task))))
+    .slice(0, 100)
+    .map(p => ({ id: p.id, name: String(p.name || `Page ${p.id}`).slice(0, 200), token: p.access_token }));
+}
+
+/** Asks Facebook to send this Page's messages to our webhook (subscribe) or to stop (unsubscribe). */
+export async function setPageSubscription({ pageId, pageToken, appSecret, graphVersion, subscribe, fetchImpl = globalThis.fetch }) {
+  if (!isNumericId(pageId) || typeof pageToken !== 'string' || !PAGE_TOKEN.test(pageToken)) throw new Error('Facebook request failed');
+  const query = { appsecret_proof: appSecretProof(pageToken, appSecret), ...(subscribe ? { subscribed_fields: 'messages' } : {}) };
+  const result = await graph(fetchImpl, graphVersion, `${pageId}/subscribed_apps`, { method: subscribe ? 'POST' : 'DELETE', token: pageToken, query });
+  if (result.success !== true) throw new Error('Facebook request failed');
 }
