@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { openDatabase } from './db.mjs';
 import { AppError, createVault, cleanText, hash, newToken, objectKeys, validProduct } from './security.mjs';
 import { DAY_MS, PAID_PLANS, PAYMENT_METHODS, PLAN_DAYS, PLANS, usageMonth } from './plans.mjs';
+import { DEFAULT_RULES } from './engine.mjs';
 
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
   'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
   'portal_simulator', 'bot_replies', 'bot_rules'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '3';
+const SCHEMA_VERSION = '4';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -133,6 +134,15 @@ const LOCKDOWN_SQL = `
 
 const isUniqueViolation = error => error?.code === '23505';
 
+/** Adds the starter keyword replies to a shop; the first is listed first (newest). */
+async function seedDefaultRules(db, tenantId) {
+  const base = Date.now();
+  for (const [i, rule] of DEFAULT_RULES.entries()) {
+    await db.run('INSERT INTO bot_rules(id,tenant_id,keywords,reply,created_at) VALUES(?,?,?,?,?)',
+      [randomUUID(), tenantId, JSON.stringify(rule.keywords), rule.reply, new Date(base - i).toISOString()]);
+  }
+}
+
 /**
  * Opens the database, creates/updates the schema and returns the async data API.
  * @param {{url?: string, dataDir?: string, caCert?: string}} database
@@ -151,6 +161,12 @@ export async function createStore(database = {}, dataKey) {
         await db.lock('growup-schema');
         await db.exec(SCHEMA_SQL);
         await db.exec(LOCKDOWN_SQL);
+        // v4: shops created before starter keyword replies existed get them once.
+        if (await schemaVersion() === '3') {
+          for (const { id } of await db.all('SELECT id FROM tenants t WHERE NOT EXISTS (SELECT 1 FROM bot_rules r WHERE r.tenant_id=t.id)')) {
+            await seedDefaultRules(db, id);
+          }
+        }
         await db.run(`INSERT INTO metadata(key,value) VALUES('schema_version',?)
           ON CONFLICT (key) DO UPDATE SET value=excluded.value`, [SCHEMA_VERSION]);
       });
@@ -197,7 +213,10 @@ export async function createStore(database = {}, dataKey) {
       cleanText(name, 'shop name', 1, 100);
       if (!Number.isSafeInteger(delivery_fee_minor) || delivery_fee_minor < 0 || delivery_fee_minor > 1000000) throw new AppError(400, 'Invalid delivery fee');
       const id = randomUUID(), token = newToken('s');
-      await db.run('INSERT INTO tenants(id,name,token_hash,delivery_fee_minor) VALUES(?,?,?,?)', [id, name, hash(token), delivery_fee_minor]);
+      await db.transaction(async () => {
+        await db.run('INSERT INTO tenants(id,name,token_hash,delivery_fee_minor) VALUES(?,?,?,?)', [id, name, hash(token), delivery_fee_minor]);
+        await seedDefaultRules(db, id);
+      });
       return { tenant: { id, name, delivery_fee_minor }, token };
     },
     tenant: id => db.one('SELECT id,name,delivery_fee_minor FROM tenants WHERE id=?', [id]),
@@ -574,7 +593,7 @@ export async function createStore(database = {}, dataKey) {
     },
     // ---- Seller keyword rules: "when a customer writes X, reply Y" ----
     async botRules(tenantId) {
-      return (await db.all('SELECT id,keywords,reply,created_at FROM bot_rules WHERE tenant_id=? ORDER BY created_at', [tenantId]))
+      return (await db.all('SELECT id,keywords,reply,created_at FROM bot_rules WHERE tenant_id=? ORDER BY created_at DESC, id', [tenantId]))
         .map(row => ({ ...row, keywords: JSON.parse(row.keywords) }));
     },
     async saveBotRule(tenantId, input) {

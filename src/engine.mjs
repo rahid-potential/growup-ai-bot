@@ -77,11 +77,44 @@ export const DEFAULT_REPLIES = {
   },
 };
 
+/**
+ * Starter keyword replies every new shop gets, so sellers see how keyword replies work.
+ * Sellers edit or delete them on the Bot replies page. Keywords are phrases that do not
+ * appear in product questions, so they never take over a product search.
+ */
+export const DEFAULT_RULES = [
+  {
+    keywords: ['return', 'exchange', 'ferot', 'bodlano', 'ফেরত', 'বদলানো'],
+    reply: 'Returns and exchanges: send /human with your order reference and the seller will help you.\n' +
+      'ফেরত বা বদলের জন্য অর্ডার রেফারেন্সসহ /human লিখুন, বিক্রেতা আপনাকে সাহায্য করবেন।',
+  },
+  {
+    keywords: ['delivery time', 'kobe pabo', 'koto din lagbe', 'কবে পাব', 'কত দিন লাগবে'],
+    reply: 'Delivery usually takes 1–3 days inside Dhaka and 3–5 days outside Dhaka.\n' +
+      'ঢাকার ভেতরে সাধারণত ১–৩ দিন এবং ঢাকার বাইরে ৩–৫ দিনে ডেলিভারি হয়।',
+  },
+  {
+    keywords: ['discount', 'offer', 'chhar', 'ছাড়', 'অফার'],
+    reply: 'Prices in our catalogue are the current prices. Any offer is shown with the product.\n' +
+      'ক্যাটালগের দামই বর্তমান দাম। কোনো অফার থাকলে পণ্যের সাথেই দেখানো হয়।',
+  },
+  {
+    keywords: ['shop location', 'dokan kothay', 'apnader address', 'দোকান কোথায়'],
+    reply: '{shop} is an online shop. We deliver all over Bangladesh with cash on delivery.\n' +
+      '{shop} একটি অনলাইন দোকান। আমরা সারা বাংলাদেশে ক্যাশ অন ডেলিভারিতে পণ্য পাঠাই।',
+  },
+  {
+    keywords: ['contact', 'jogajog', 'যোগাযোগ', 'call korbo'],
+    reply: 'Send /human and the seller will reply to you here.\n' +
+      'বিক্রেতার সাথে কথা বলতে /human লিখুন, বিক্রেতা এখানেই উত্তর দেবেন।',
+  },
+];
+
 function fill(template, vars) {
   return template.replace(/\{(shop|delivery_fee|product)\}/g, (_, name) => vars[name] ?? '');
 }
 
-/** The seller keyword rule whose keyword (a word or phrase) appears in the message, or null. */
+/** The first seller keyword rule (rules come newest first) whose keyword, a word or phrase, appears in the message, or null. */
 export function matchRule(text, rules) {
   if (!Array.isArray(rules) || !rules.length) return null;
   const said = words(text);

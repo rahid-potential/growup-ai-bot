@@ -65,7 +65,8 @@ Products → **Delete** (asks for confirmation) removes a product and its pictur
 
 ## Bot replies (seller wording and keyword replies)
 Menu → **Bot replies**.
-- **Keyword replies:** "when a customer's message contains one of these keywords, send this reply", for example keywords `return, ferot, ফেরত` → "You can return an item within 3 days." Keywords match whole words or phrases in English, Bangla or Banglish. They are checked before every other reply and never call the AI, and they do not run during checkout. Up to 50 per seller.
+- **Keyword replies:** "when a customer's message contains one of these keywords, send this reply", for example keywords `return, ferot, ফেরত` → "You can return an item within 3 days." Keywords match whole words or phrases in English, Bangla or Banglish. They are checked before every other reply and never call the AI, and they do not run during checkout. When two keyword replies match, the newest one is used. Up to 50 per seller.
+  Every shop starts with five example keyword replies (return/exchange, delivery time, discount/offer, shop location, contact), defined in `DEFAULT_RULES` in `src/engine.mjs`. Their keywords never appear in product questions. Sellers should check them, especially the delivery time, and edit or delete them; deleted examples do not come back.
 - **Standard replies:** rewrite the greeting, thank-you, delivery charge, payment/COD, `/human`, product unavailable and product not found replies in English and Bangla. Leave a box empty to use the default. `{shop}`, `{delivery_fee}` and `{product}` are filled in by the bot, so the delivery charge still comes from the database.
 
 Each seller's replies and keyword rules are separate from other sellers'.

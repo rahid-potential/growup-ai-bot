@@ -392,7 +392,7 @@ async function botRepliesPage() {
   const { defaults, replies, rules } = data;
   shell(heading('Bot replies', 'Choose what your bot says. Prices and stock still come from your product list.') +
     `<div class="card"><div class="row"><h2>Keyword replies</h2><button id="addrule">+ Add keyword reply</button></div>
-      <p class="muted">When a customer's message contains one of the keywords, the bot sends your reply. Keyword replies are checked before every other reply. Write keywords in English, Bangla or Banglish, for example: <em>return, ferot, ফেরত</em>.</p>
+      <p class="muted">When a customer's message contains one of the keywords, the bot sends your reply. Keyword replies are checked before every other reply. Write keywords in English, Bangla or Banglish, for example: <em>return, ferot, ফেরত</em>. Your shop starts with a few example keyword replies: check them and edit or delete them to match your shop. When two keyword replies match, the newest one is used.</p>
       <div id="ruleeditor"></div>
       ${table(['Keywords', 'Reply', ''], rules.map(r => `<tr><td>${r.keywords.map(k => `<span class="pill">${e(k)}</span>`).join(' ')}</td><td class="replytext">${e(r.reply)}</td>
         <td class="actions"><button class="secondary" data-rule="${e(r.id)}">Edit</button><button class="danger" data-delrule="${e(r.id)}">Delete</button></td></tr>`))}</div>

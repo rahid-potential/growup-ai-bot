@@ -13,7 +13,7 @@ The seller token is created by setup and kept in the private local credentials f
 | POST `/api/products/:sku/availability` | Seller | `{available:true}` or `{available:false}`. An unavailable product is listed as "Unavailable" and cannot be ordered, even with stock |
 | GET `/api/bot/replies` | Seller | `{defaults, replies}`: the built-in reply texts and the seller's own versions |
 | POST `/api/bot/replies` | Seller | `{key, en?, bn?}`; an empty text returns that language to the default. Keys: `greeting`, `thanks`, `delivery`, `payment`, `human`, `unavailable`, `not_found` |
-| GET `/api/bot/rules` | Seller | `{rules:[{id,keywords,reply}]}`: the seller's keyword replies |
+| GET `/api/bot/rules` | Seller | `{rules:[{id,keywords,reply}]}`: the seller's keyword replies, newest first (a new shop starts with five example rules) |
 | POST `/api/bot/rules` | Seller | `{keywords:[...], reply}` creates a rule (max 50); add `id` to edit one. 1–10 keywords, reply up to 1000 characters |
 | DELETE `/api/bot/rules/:id` | Seller | Delete a keyword reply |
 | POST `/api/conversations` | Seller | `{language:"en"}` or `{language:"bn"}`; returns conversation ID/token |

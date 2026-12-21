@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.mjs';
 import { createStore } from '../src/store.mjs';
+import { DEFAULT_RULES } from '../src/engine.mjs';
 
 const product = (changes = {}) => ({
   sku: 'TSHIRT-BLK-M', name: 'Cotton T-shirt', variant: 'Black / M',
@@ -682,6 +683,14 @@ test('sellers edit bot replies and keyword replies; each seller has their own', 
   assert.equal(defaults.status, 200);
   assert.ok(defaults.data.defaults.greeting.en);
   assert.deepEqual(defaults.data.replies, {});
+  // Every shop starts with the starter keyword replies; product questions are not caught by them.
+  const starter = (await api('/api/bot/rules')).data.rules;
+  assert.deepEqual(starter.map(r => r.keywords[0]), DEFAULT_RULES.map(r => r.keywords[0]));
+  const shopper = await conversation();
+  assert.match((await chat(shopper, 'kobe pabo?')).data.reply, /^Delivery usually takes/);
+  assert.match((await chat(shopper, 'dokan kothay?')).data.reply, /^Demo Clothing is an online shop/);
+  assert.match((await chat(shopper, 'kalo tshirt ache?')).data.reply, /TSHIRT-BLK-M \| Cotton T-shirt/);
+  assert.match((await chat(shopper, 'delivery charge koto?')).data.reply, /delivery fee is BDT 60\.00/);
   assert.equal((await api('/api/bot/replies', { body: { key: 'nope', en: 'x' } })).status, 400);
   assert.equal((await api('/api/bot/replies', { body: { key: 'greeting', en: 'Salam! {shop} e apnake swagatam.' } })).status, 200);
   const rule = await api('/api/bot/rules', { body: { keywords: ['Return', 'ferot'], reply: 'Return within 3 days.' } });
@@ -702,8 +711,31 @@ test('sellers edit bot replies and keyword replies; each seller has their own', 
   assert.equal(edited.status, 200);
   assert.equal((await chat(session, 'refund?')).data.reply, 'Refund in 7 days.');
   assert.equal((await api(`/api/bot/rules/${rule.data.rule.id}`, { method: 'DELETE' })).status, 200);
-  assert.deepEqual((await api('/api/bot/rules')).data.rules, []);
+  assert.equal((await api('/api/bot/rules')).data.rules.length, DEFAULT_RULES.length, 'only the starter replies are left');
   // An empty text goes back to the default reply.
   await api('/api/bot/replies', { body: { key: 'greeting', en: '' } });
   assert.match((await chat(session, 'hello')).data.reply, /^Hello! Welcome to Demo Clothing\./);
+});
+
+test('upgrading an existing database gives shops without keyword replies the starter ones, once', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'growup-upgrade-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dataKey = randomBytes(32).toString('base64');
+  let store = await createStore({ dataDir: dir }, dataKey);
+  const empty = (await store.createTenant({ name: 'Old Shop' })).tenant.id;
+  const custom = (await store.createTenant({ name: 'Custom Shop' })).tenant.id;
+  // Make it look like a version-3 database: one shop with no rules, one with its own rule only.
+  await store.db.run('DELETE FROM bot_rules');
+  await store.saveBotRule(custom, { keywords: ['hours'], reply: 'Open 10 to 8.' });
+  await store.db.run("UPDATE metadata SET value='3' WHERE key='schema_version'");
+  await store.close();
+
+  store = await createStore({ dataDir: dir }, dataKey);
+  assert.equal((await store.botRules(empty)).length, DEFAULT_RULES.length);
+  assert.deepEqual((await store.botRules(custom)).map(r => r.reply), ['Open 10 to 8.'], 'a shop that already has rules is left alone');
+  await store.db.run('DELETE FROM bot_rules WHERE tenant_id=?', [empty]);
+  await store.close();
+  store = await createStore({ dataDir: dir }, dataKey);
+  assert.equal((await store.botRules(empty)).length, 0, 'deleted starter replies do not come back');
+  await store.close();
 });
