@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { openDatabase } from './db.mjs';
 import { AppError, createVault, cleanText, hash, newToken, objectKeys, validProduct } from './security.mjs';
-import { DAY_MS, PAID_PLANS, PAYMENT_METHODS, PLAN_DAYS, PLANS, usageMonth } from './plans.mjs';
+import { DAY_MS, PAID_PLANS, PLAN_DAYS, PLANS, usageMonth } from './plans.mjs';
 import { DEFAULT_RULES } from './engine.mjs';
 
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
   'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
-  'portal_simulator', 'bot_replies', 'bot_rules'];
+  'portal_simulator', 'bot_replies', 'bot_rules', 'payment_methods', 'password_resets'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '4';
+const SCHEMA_VERSION = '5';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -81,7 +81,7 @@ const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS payments (
     id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
     plan TEXT NOT NULL CHECK(plan IN ('basic','pro')), amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
-    method TEXT NOT NULL CHECK(method IN ('bkash','nagad')), trx_id TEXT NOT NULL, sender_enc TEXT NOT NULL,
+    method TEXT NOT NULL, trx_id TEXT NOT NULL, sender_enc TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')), reason TEXT,
     created_at TEXT NOT NULL, decided_at TEXT, UNIQUE(method,trx_id)
   );
@@ -115,6 +115,19 @@ const SCHEMA_SQL = `
     reply TEXT NOT NULL, created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS bot_rules_tenant ON bot_rules(tenant_id,created_at);
+  -- v5: payment methods the admin manages (mobile banking or bank account), and email password-reset codes.
+  CREATE TABLE IF NOT EXISTS payment_methods (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('mobile','bank')), name TEXT NOT NULL,
+    account_number TEXT NOT NULL, account_name TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+    district TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TEXT NOT NULL
+  );
+  ALTER TABLE payments DROP CONSTRAINT IF EXISTS payments_method_check;
+  ALTER TABLE payments ADD COLUMN IF NOT EXISTS method_id TEXT;
+  CREATE TABLE IF NOT EXISTS password_resets (
+    email TEXT PRIMARY KEY, code_hash TEXT NOT NULL, code_expires BIGINT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    token_hash TEXT, token_expires BIGINT, sent_at BIGINT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
   CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
   CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(tenant_id,created_at);
@@ -469,14 +482,23 @@ export async function createStore(database = {}, dataKey) {
     },
     async requestPayment(tenantId, input) {
       if (!input || typeof input !== 'object') throw new AppError(400, 'Invalid payment request');
-      const plan = String(input.plan ?? ''), method = String(input.method ?? '').toLowerCase();
+      const plan = String(input.plan ?? '');
       if (!PAID_PLANS.includes(plan)) throw new AppError(400, 'Choose the Basic or Pro plan');
-      if (!PAYMENT_METHODS.includes(method)) throw new AppError(400, 'Choose bKash or Nagad');
+      const chosen = typeof input.method_id === 'string' ? await api.paymentMethod(input.method_id) : null;
+      if (!chosen || !chosen.active) throw new AppError(400, 'Choose a payment method');
+      const method = chosen.name, bank = chosen.kind === 'bank';
       const trxId = String(input.trx_id ?? '').trim().toUpperCase();
-      if (!/^[A-Z0-9]{8,12}$/.test(trxId)) throw new AppError(400, 'Transaction ID must be 8–12 letters or digits');
-      let sender = String(input.sender ?? '').replace(/[\s-]/g, '');
-      if (sender.startsWith('+880')) sender = '0' + sender.slice(4);
-      if (!/^01[3-9]\d{8}$/.test(sender)) throw new AppError(400, 'Enter the Bangladesh mobile number you paid from');
+      if (bank ? !/^[A-Z0-9-]{4,30}$/.test(trxId) : !/^[A-Z0-9]{6,20}$/.test(trxId)) {
+        throw new AppError(400, bank ? 'Reference number must be 4–30 letters, digits or dashes' : 'Transaction ID must be 6–20 letters or digits');
+      }
+      let sender;
+      if (bank) sender = cleanText(String(input.sender ?? ''), 'account you paid from', 3, 80);
+      else {
+        sender = String(input.sender ?? '').replace(/[\s-]/g, '');
+        if (sender.startsWith('+880')) sender = '0' + sender.slice(4);
+        // Rocket account numbers have one extra digit after the 11-digit mobile number.
+        if (!/^01[3-9]\d{8}\d?$/.test(sender)) throw new AppError(400, 'Enter the mobile number you paid from');
+      }
       try {
         return await db.transaction(async () => {
           await db.lock(`tenant:${tenantId}`);
@@ -489,9 +511,9 @@ export async function createStore(database = {}, dataKey) {
             throw new AppError(409, 'This transaction ID has already been submitted');
           }
           const id = randomUUID();
-          await db.run(`INSERT INTO payments(id,tenant_id,plan,amount_minor,method,trx_id,sender_enc,status,reason,created_at,decided_at)
-            VALUES(?,?,?,?,?,?,?,'pending',NULL,?,NULL)`,
-          [id, tenantId, plan, PLANS[plan].price_minor, method, trxId, vault.seal(sender, `payment:${tenantId}:${id}`), at()]);
+          await db.run(`INSERT INTO payments(id,tenant_id,plan,amount_minor,method,method_id,trx_id,sender_enc,status,reason,created_at,decided_at)
+            VALUES(?,?,?,?,?,?,?,?,'pending',NULL,?,NULL)`,
+          [id, tenantId, plan, PLANS[plan].price_minor, method, chosen.id, trxId, vault.seal(sender, `payment:${tenantId}:${id}`), at()]);
           await api.audit(tenantId, 'payment_submitted', id);
           return api.payment(id);
         });
@@ -500,6 +522,51 @@ export async function createStore(database = {}, dataKey) {
         if (isUniqueViolation(error)) throw new AppError(409, 'This transaction ID has already been submitted');
         throw error;
       }
+    },
+    // ---- Payment methods the admin sets up; sellers see the active ones on the Subscription page ----
+    async listPaymentMethods({ activeOnly = false } = {}) {
+      return db.all(`SELECT id,kind,name,account_number,account_name,branch,district,note,active,created_at FROM payment_methods
+        ${activeOnly ? 'WHERE active' : ''} ORDER BY created_at, id`);
+    },
+    paymentMethod: id => db.one('SELECT id,kind,name,account_number,account_name,branch,district,note,active FROM payment_methods WHERE id=?', [id]),
+    /** Creates a payment method, or updates one when input.id is given. */
+    async savePaymentMethod(input) {
+      objectKeys(input, ['id', 'kind', 'name', 'account_number', 'account_name', 'branch', 'district', 'note', 'active']);
+      const kind = input.kind;
+      if (kind !== 'mobile' && kind !== 'bank') throw new AppError(400, 'Choose mobile banking or bank account');
+      const optional = (value, label, max) => value === undefined || value === '' ? '' : cleanText(String(value), label, 1, max);
+      const bank = kind === 'bank';
+      const m = {
+        kind,
+        name: cleanText(String(input.name ?? ''), bank ? 'bank name' : 'method name', 1, bank ? 100 : 60),
+        account_number: String(input.account_number ?? '').trim(),
+        account_name: bank ? cleanText(String(input.account_name ?? ''), 'account name', 1, 100) : optional(input.account_name, 'account name', 100),
+        branch: bank ? cleanText(String(input.branch ?? ''), 'branch name', 1, 100) : '',
+        district: bank ? cleanText(String(input.district ?? ''), 'district', 1, 60) : '',
+        note: optional(input.note, 'note', 500),
+        active: input.active === undefined ? true : input.active,
+      };
+      if (typeof m.active !== 'boolean') throw new AppError(400, 'Invalid status');
+      if (bank ? !/^[0-9A-Za-z][0-9A-Za-z -]{3,33}$/.test(m.account_number) : !/^\+?[0-9][0-9 -]{4,24}$/.test(m.account_number)) {
+        throw new AppError(400, bank ? 'Enter a valid bank account number' : 'Enter a valid account number');
+      }
+      const values = [m.kind, m.name, m.account_number, m.account_name, m.branch, m.district, m.note, m.active];
+      if (input.id !== undefined) {
+        if (typeof input.id !== 'string' || !await api.paymentMethod(input.id)) throw new AppError(404, 'Payment method not found');
+        await db.run(`UPDATE payment_methods SET kind=?,name=?,account_number=?,account_name=?,branch=?,district=?,note=?,active=?
+          WHERE id=?`, [...values, input.id]);
+        return api.paymentMethod(input.id);
+      }
+      if ((await db.one('SELECT COUNT(*)::int AS n FROM payment_methods')).n >= 20) throw new AppError(400, 'You can have up to 20 payment methods');
+      const id = randomUUID();
+      await db.run(`INSERT INTO payment_methods(id,kind,name,account_number,account_name,branch,district,note,active,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`, [id, ...values, at()]);
+      return api.paymentMethod(id);
+    },
+    async deletePaymentMethod(id) {
+      // Past payments keep the method's name, so deleting a method never changes payment history.
+      if (!await db.run('DELETE FROM payment_methods WHERE id=?', [id])) throw new AppError(404, 'Payment method not found');
+      return { deleted: id };
     },
     async payment(id) {
       const row = await db.one('SELECT * FROM payments WHERE id=?', [id]);

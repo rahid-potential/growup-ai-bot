@@ -28,18 +28,17 @@ Customers never see stock counts. Replies show the price, plus "Out of stock" wh
 
 Catalogue (rule-based) replies are unlimited on every plan. Plans are defined in `src/plans.mjs`.
 
-**Seller upgrade flow (manual bKash/Nagad):** Subscription page → choose a plan → send the amount to the merchant number shown → enter the number paid from and the TrxID → status "pending" until the admin verifies it. Renewing the current plan adds 30 days to its end date. When a paid plan expires the shop falls back to Free; the bot keeps working. When the monthly AI allowance is used up, customers get catalogue replies and the dashboard suggests upgrading.
+**Seller upgrade flow (manual payment):** Subscription page → choose a plan → choose a payment method (bKash, Nagad, Rocket, a bank, …) → the method's details and the admin's note appear → send the amount → enter the number or account paid from and the transaction ID / bank reference → status "pending" until the admin verifies it. Renewing the current plan adds 30 days to its end date. When a paid plan expires the shop falls back to Free; the bot keeps working. When the monthly AI allowance is used up, customers get catalogue replies and the dashboard suggests upgrading.
 
-Set the merchant numbers shown to sellers in `.env`:
-```dotenv
-PAYMENT_BKASH_NUMBER=01XXXXXXXXX
-PAYMENT_NAGAD_NUMBER=01XXXXXXXXX
-```
+The payment methods sellers see are managed by the admin (below). The older `PAYMENT_BKASH_NUMBER` / `PAYMENT_NAGAD_NUMBER` settings, if set, become bKash/Nagad methods once on first start.
+
+**Forgot password:** on the sign-in page, *Forgot password?* → enter the full email → if that email has an account, a 6-digit code is emailed to it (the page says the same thing either way, so it cannot be used to find accounts) → enter the code → create a new password. The code works for 10 minutes and once; five wrong codes end it; a new code can be asked for after a minute. Changing the password signs the account out on every device. Email goes through Gmail SMTP: set `SMTP_USER` and `SMTP_PASS` (a Google app password) in `.env`. Without them, a local computer prints the code in the terminal.
 
 ## Admin console
 Sign in with the admin account from `data/portal-login.txt`.
 - **Overview:** seller count, active paid plans, pending payments, revenue this month, plan mix.
-- **Payments:** pending / approved / rejected tabs. Check each TrxID in your bKash/Nagad merchant app, then Approve (the plan starts immediately) or Reject with a reason the seller sees.
+- **Payment methods:** add mobile banking (bKash, Nagad, Rocket, Upay or any other name: number, optional account name) or bank accounts (bank name, account name, account number, branch, district). Each method has an optional note that sellers see as a special payment note, and a *Show to sellers* switch. Editing or deleting a method does not change payments already submitted.
+- **Payments:** pending / approved / rejected tabs. Check each transaction ID in your mobile banking or bank account, then Approve (the plan starts immediately) or Reject with a reason the seller sees.
 - **Sellers → Manage:** set any plan for 1–366 days; suspend with a reason (the seller is signed out, cannot sign in, their API calls and bot replies stop) or reactivate; rotate the seller's API token (the seller never sees it; the portal stores the new one encrypted); reset the seller's password (the new password is shown once).
 
 Every admin action is recorded in the core audit log. Automatic payment gateways (SSLCommerz, bKash PGW) need a registered merchant account and are future work.
@@ -78,4 +77,4 @@ Products → **Import CSV**. Columns: `sku,name,variant,price,stock,keywords`. P
 Sign in as seller, open Products, import `docs/sample-products.csv` or add/edit a variant, open Bot playground, start an English or Bangla conversation, ask a question such as `kalo tshirt ache?`, enter `/catalog`, `/buy TSHIRT-BLK-M 1`, then fictional name, phone, address and `/confirm`. Open Orders and accept the request. Inventory is updated transactionally. Use `/human` in a conversation to test seller replies and resume in Live inbox. Register a separate seller to test isolation. Sign out and use admin credentials to view the account directory.
 
 ## Boundaries
-A functional MVP, not a hardened commercial SaaS. Stack: vanilla JS/CSS, Node HTTP and PostgreSQL (Supabase online, embedded PGlite locally). Online it runs as one Vercel serverless function (or one always-on Node server) behind HTTPS with Secure/HttpOnly/SameSite=Strict cookies, host and origin checks, login rate limits, encrypted customer data and private-schema tables with row-level security. Not included: automated Facebook OAuth, multi-page live routing, automatic payment-gateway billing, Messenger image attachments, email verification, password reset by email, MFA, monitoring/alerting, or database backups beyond what Supabase provides. Rate limits are kept per process/instance, so they are weaker on serverless hosting. Dashboard metrics come from bounded API lists, not full historical analytics. Before a commercial launch: independent security and load testing, privacy/deletion workflows, Meta app review, and backup/restore drills.
+A functional MVP, not a hardened commercial SaaS. Stack: vanilla JS/CSS, Node HTTP and PostgreSQL (Supabase online, embedded PGlite locally). Online it runs as one Vercel serverless function (or one always-on Node server) behind HTTPS with Secure/HttpOnly/SameSite=Strict cookies, host and origin checks, login rate limits, encrypted customer data and private-schema tables with row-level security. Not included: automated Facebook OAuth, multi-page live routing, automatic payment-gateway billing, Messenger image attachments, email verification, MFA, monitoring/alerting, or database backups beyond what Supabase provides. Rate limits are kept per process/instance, so they are weaker on serverless hosting. Dashboard metrics come from bounded API lists, not full historical analytics. Before a commercial launch: independent security and load testing, privacy/deletion workflows, Meta app review, and backup/restore drills.

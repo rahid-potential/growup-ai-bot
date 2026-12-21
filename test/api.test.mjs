@@ -519,21 +519,24 @@ test('order reference is shown in Bangla for Bangla conversations', async (t) =>
   assert.match(submitted.data.reply, /অর্ডার রেফারেন্স: [a-f0-9-]{36}/);
 });
 
-test('manual bKash/Nagad payments: validation, one pending request, unique TrxID, approve and renew', async (t) => {
+test('manual payments: validation, one pending request, unique TrxID, approve and renew', async (t) => {
   const store = await createStore({}, randomBytes(32).toString('base64'));
   t.after(() => store.close());
   const { tenant } = await store.createTenant({ name: 'Plan Shop' });
   const other = (await store.createTenant({ name: 'Other Shop' })).tenant;
   assert.equal((await store.subscription(tenant.id)).effective_plan, 'free');
   assert.equal((await store.subscription(tenant.id)).ai_limit, 100);
-  const good = { plan: 'basic', method: 'bkash', trx_id: 'ab12cd34ef', sender: '+8801712345678' };
-  for (const bad of [{ ...good, plan: 'free' }, { ...good, plan: 'gold' }, { ...good, method: 'card' }, { ...good, trx_id: 'x' }, { ...good, trx_id: 'AB12;DROP' }, { ...good, sender: '12345' }]) {
+  const bkash = await store.savePaymentMethod({ kind: 'mobile', name: 'bKash', account_number: '01711111111' });
+  const hidden = await store.savePaymentMethod({ kind: 'mobile', name: 'Upay', account_number: '01722222222', active: false });
+  const good = { plan: 'basic', method_id: bkash.id, trx_id: 'ab12cd34ef', sender: '+8801712345678' };
+  for (const bad of [{ ...good, plan: 'free' }, { ...good, plan: 'gold' }, { ...good, method_id: 'card' }, { ...good, method_id: hidden.id }, { ...good, trx_id: 'x' }, { ...good, trx_id: 'AB12;DROP' }, { ...good, sender: '12345' }]) {
     await assert.rejects(() => store.requestPayment(tenant.id, bad), { status: 400 });
   }
   const payment = await store.requestPayment(tenant.id, good);
   assert.equal(payment.trx_id, 'AB12CD34EF');
   assert.equal(payment.sender, '01712345678');
   assert.equal(payment.amount_minor, 49900);
+  assert.equal(payment.method, 'bKash', 'the method name is kept with the payment');
   await assert.rejects(() => store.requestPayment(tenant.id, { ...good, trx_id: 'ZZ12CD34EF' }), { status: 409 });
   await assert.rejects(() => store.requestPayment(other.id, good), { status: 409 }, 'a TrxID cannot be reused by another seller');
   await assert.rejects(() => store.decidePayment(payment.id, 'reject', ''), { status: 400 }, 'rejection needs a reason');
@@ -551,6 +554,38 @@ test('manual bKash/Nagad payments: validation, one pending request, unique TrxID
   assert.equal((await store.subscription(tenant.id)).effective_plan, 'basic');
   assert.equal((await store.listPayments({ tenantId: other.id })).length, 0);
   assert.equal((await store.listPayments({ status: 'approved' })).length, 2);
+
+  // Bank transfer: account name or number as "paid from", a bank reference number.
+  const bank = await store.savePaymentMethod({ kind: 'bank', name: 'Dutch-Bangla Bank', account_name: 'GrowUp AI Ltd', account_number: '1101100012345',
+    branch: 'Motijheel', district: 'Dhaka', note: 'Write your shop name in the reference.' });
+  await assert.rejects(() => store.requestPayment(other.id, { plan: 'basic', method_id: bank.id, sender: 'x', trx_id: 'REF-2026-001' }), { status: 400 });
+  const wire = await store.requestPayment(other.id, { plan: 'basic', method_id: bank.id, sender: 'Rahim Traders A/C 2233', trx_id: 'ref-2026-001' });
+  assert.deepEqual([wire.method, wire.sender, wire.trx_id], ['Dutch-Bangla Bank', 'Rahim Traders A/C 2233', 'REF-2026-001']);
+  // Deleting a method keeps payment history; past payments still show its name.
+  await store.deletePaymentMethod(bank.id);
+  assert.equal((await store.payment(wire.id)).method, 'Dutch-Bangla Bank');
+});
+
+test('payment methods: mobile and bank details are checked, hidden ones are not offered', async (t) => {
+  const store = await createStore({}, randomBytes(32).toString('base64'));
+  t.after(() => store.close());
+  for (const bad of [
+    { kind: 'card', name: 'Visa', account_number: '4111' },
+    { kind: 'mobile', name: '', account_number: '01711111111' },
+    { kind: 'mobile', name: 'bKash', account_number: 'call me' },
+    { kind: 'bank', name: 'City Bank', account_name: 'GrowUp', account_number: '123456789', branch: 'Gulshan' },
+    { kind: 'mobile', name: 'bKash', account_number: '01711111111', extra: 1 },
+    { kind: 'mobile', name: 'bKash', account_number: '01711111111', note: 'x'.repeat(501) },
+  ]) await assert.rejects(() => store.savePaymentMethod(bad), { status: 400 }, JSON.stringify(bad).slice(0, 60));
+  const rocket = await store.savePaymentMethod({ kind: 'mobile', name: 'Rocket', account_number: '017111111112', note: 'Send Money only.\nNo Cash Out.' });
+  assert.equal(rocket.note, 'Send Money only.\nNo Cash Out.');
+  await store.savePaymentMethod({ id: rocket.id, kind: 'mobile', name: 'Rocket', account_number: '017111111112', active: false });
+  assert.deepEqual(await store.listPaymentMethods({ activeOnly: true }), []);
+  assert.equal((await store.listPaymentMethods()).length, 1);
+  const { tenant } = await store.createTenant({ name: 'Rocket Shop' });
+  await store.savePaymentMethod({ id: rocket.id, kind: 'mobile', name: 'Rocket', account_number: '017111111112' });
+  const paid = await store.requestPayment(tenant.id, { plan: 'pro', method_id: rocket.id, sender: '017222222223', trx_id: '1234567890' });
+  assert.equal(paid.sender, '017222222223', 'Rocket numbers have 12 digits');
 });
 
 test('expired paid plans fall back to Free, and admin can set plans', async (t) => {

@@ -12,7 +12,6 @@ export const PLANS = Object.freeze({
 });
 
 export const PAID_PLANS = ['basic', 'pro'];
-export const PAYMENT_METHODS = ['bkash', 'nagad'];
 export const PLAN_DAYS = 30;
 export const DAY_MS = 86400000;
 

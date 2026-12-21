@@ -39,6 +39,7 @@ function showFromUrl() {
   const view = viewFromUrl();
   if (!user) {
     if (view === 'login' || view === 'register') auth(view === 'register');
+    else if (view === 'forgot') forgotPassword();
     else landing();
     return;
   }
@@ -188,7 +189,7 @@ async function landing() {
 }
 
 // ---------- sign in / sign up ----------
-function auth(register = false) {
+function auth(register = false, notice = '') {
   remember(register ? 'register' : 'login'); shownView = register ? 'register' : 'login';
   document.documentElement.lang = 'en';
   root.innerHTML = `<div class="auth">
@@ -199,19 +200,22 @@ function auth(register = false) {
       <button class="ghost back" id="home">← Back to home</button>
       <h1>${register ? 'Create your free account' : 'Welcome back'}</h1>
       <p class="muted">${register ? (pendingPlan ? `You chose the ${e(pendingPlan)} plan. You can pay for it right after signing up.` : 'Start on the Free plan. Upgrade any time.') : 'Sign in to your business workspace.'}</p>
+      ${notice ? `<p class="notice">${e(notice)}</p>` : ''}
       <div id="formerror" class="formerror" role="alert" aria-live="assertive"></div>
       <form id="login" novalidate>
         ${register ? '<label for="name">Business or Facebook page name</label><input id="name" name="name" required maxlength="100" autocomplete="organization">' : ''}
         <label for="email">Email address</label><input id="email" type="email" name="email" required autocomplete="email">
         <label for="password">Password</label><input id="password" type="password" name="password" minlength="12" maxlength="128" required autocomplete="${register ? 'new-password' : 'current-password'}" aria-describedby="pwhint">
         <div class="pwrow"><small id="pwhint">At least 12 characters.</small><label class="inline"><input type="checkbox" id="showpw"> Show password</label></div>
+        ${register ? '' : '<p class="right"><button type="button" class="link" id="forgot">Forgot password?</button></p>'}
         <button id="submit">${register ? 'Create account' : 'Sign in'}</button>
       </form>
       <p class="muted center">${register ? 'Already have an account?' : 'New seller?'} <button class="link" id="switch">${register ? 'Sign in' : 'Create a free account'}</button></p>
-      ${register ? '' : '<p class="muted center small">Forgot your password? Ask the platform admin to reset it. Signed in? Change it under Settings.</p>'}
+
     </section></div>`;
   $('#home').onclick = landing;
   $('#switch').onclick = () => auth(!register);
+  if (!register) $('#forgot').onclick = () => forgotPassword($('#email').value.trim());
   $('#showpw').onchange = ev => { $('#password').type = ev.target.checked ? 'text' : 'password'; };
   $('#login').onsubmit = async ev => {
     ev.preventDefault();
@@ -234,10 +238,89 @@ function auth(register = false) {
   $(register ? '#name' : '#email').focus();
 }
 
+// ---------- forgot password: email -> 6-digit code -> new password ----------
+function forgotPassword(prefill = '') {
+  remember('forgot'); shownView = 'forgot';
+  document.documentElement.lang = 'en';
+  let email = prefill, token = '';
+  const frame = inner => {
+    root.innerHTML = `<div class="auth">
+      <section class="pitch"><div class="brand">GrowUp<b> AI</b></div><h1>Reset your password.</h1>
+        <p>We email you a 6-digit code. Enter it here, then choose a new password.</p></section>
+      <section class="authform"><button class="ghost back" id="toLogin">← Back to sign in</button>${inner}</section></div>`;
+    $('#toLogin').onclick = () => auth(false);
+  };
+  const busy = (button, on) => { const b = $(button); if (b) b.disabled = on; };
+
+  const askEmail = (error = '') => {
+    frame(`<h1>Forgot password</h1><p class="muted">Enter the full email address you use to sign in.</p>
+      <div id="formerror" class="formerror" role="alert" aria-live="assertive">${e(error)}</div>
+      <form id="fp1" novalidate><label for="fpemail">Email address</label><input id="fpemail" type="email" name="email" required autocomplete="email" value="${e(email)}">
+      <button id="fpsend">Send code</button></form>`);
+    $('#fp1').onsubmit = async ev => {
+      ev.preventDefault();
+      email = $('#fpemail').value.trim().toLowerCase();
+      if (!/^\S+@\S+\.\S+$/.test(email)) { $('#formerror').textContent = 'Enter your full email address.'; return; }
+      busy('#fpsend', true);
+      try { const r = await api('/auth/forgot', { email }); askCode(r.message); }
+      catch (err) { $('#formerror').textContent = err.message; busy('#fpsend', false); }
+    };
+    $('#fpemail').focus();
+  };
+
+  const askCode = (message, error = '') => {
+    frame(`<h1>Enter the code</h1><p class="notice">${e(message)}</p><p class="muted">Sent to <strong>${e(email)}</strong>. Check your spam folder too.</p>
+      <div id="formerror" class="formerror" role="alert" aria-live="assertive">${e(error)}</div>
+      <form id="fp2" novalidate><label for="fpcode">6-digit code</label>
+      <input id="fpcode" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="123456" required>
+      <button id="fpverify">Confirm code</button></form>
+      <p class="muted center">No email? <button class="link" id="fpresend">Send a new code</button> · <button class="link" id="fpother">Use another email</button></p>`);
+    $('#fp2').onsubmit = async ev => {
+      ev.preventDefault();
+      const code = $('#fpcode').value.replace(/\s+/g, '');
+      if (!/^\d{6}$/.test(code)) { $('#formerror').textContent = 'Enter the 6-digit code from the email.'; return; }
+      busy('#fpverify', true);
+      try { token = (await api('/auth/forgot/verify', { email, code })).reset_token; askPassword(); }
+      catch (err) { $('#formerror').textContent = err.message; busy('#fpverify', false); }
+    };
+    $('#fpresend').onclick = async () => {
+      try { const r = await api('/auth/forgot', { email }); askCode(r.message); toast('If the email has an account, a new code is on its way. You can ask again after a minute.'); }
+      catch (err) { $('#formerror').textContent = err.message; }
+    };
+    $('#fpother').onclick = () => askEmail();
+    $('#fpcode').focus();
+  };
+
+  const askPassword = () => {
+    frame(`<h1>Create a new password</h1><p class="muted">For <strong>${e(email)}</strong>. Every device signed in to this account will be signed out.</p>
+      <div id="formerror" class="formerror" role="alert" aria-live="assertive"></div>
+      <form id="fp3" novalidate>
+        <label for="fpnew">New password</label><input id="fpnew" type="password" minlength="12" maxlength="128" required autocomplete="new-password" aria-describedby="fphint">
+        <label for="fprepeat">Repeat new password</label><input id="fprepeat" type="password" minlength="12" maxlength="128" required autocomplete="new-password">
+        <div class="pwrow"><small id="fphint">At least 12 characters.</small><label class="inline"><input type="checkbox" id="fpshow"> Show password</label></div>
+        <button id="fpsave">Save new password</button></form>`);
+    $('#fpshow').onchange = ev => { for (const id of ['#fpnew', '#fprepeat']) $(id).type = ev.target.checked ? 'text' : 'password'; };
+    $('#fp3').onsubmit = async ev => {
+      ev.preventDefault();
+      const next = $('#fpnew').value, error = $('#formerror');
+      if (next.length < 12) { error.textContent = 'Password must be at least 12 characters.'; return; }
+      if (next !== $('#fprepeat').value) { error.textContent = 'The two passwords are not the same.'; return; }
+      busy('#fpsave', true);
+      try {
+        await api('/auth/forgot/reset', { email, reset_token: token, new_password: next });
+        auth(false, 'Your password has been changed. Sign in with your new password.');
+        $('#email').value = email; $('#password').focus();
+      } catch (err) { error.textContent = err.message; busy('#fpsave', false); }
+    };
+    $('#fpnew').focus();
+  };
+  askEmail();
+}
+
 // ---------- seller workspace ----------
 const sellerNav = ['Overview', 'Products', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Bot replies', 'Channels', 'AI settings', 'Subscription', 'Settings'];
-const adminNav = ['Overview', 'Sellers', 'Payments', 'Settings'];
-const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳' };
+const adminNav = ['Overview', 'Sellers', 'Payments', 'Payment methods', 'Settings'];
+const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣' };
 
 function shell(content) {
   const sub = subscription?.subscription;
@@ -487,17 +570,17 @@ function bindAccountForms() {
 }
 
 function subscriptionPage() {
-  const { subscription: sub, plans, payments, payment_numbers: numbers } = subscription;
+  const { subscription: sub, plans, payments, payment_methods: methods = [] } = subscription;
   const waiting = payments.find(p => p.status === 'pending');
   const current = plans.find(p => p.id === sub.effective_plan);
   const planState = sub.effective_plan === 'free'
     ? (sub.expired ? `<p class="notice warn">Your ${e(sub.plan)} plan expired. You are on the Free plan until you renew.</p>` : '<p>You are on the Free plan.</p>')
     : `<p>Active until <strong>${date(sub.expires_at)}</strong> (${daysLeft(sub.expires_at)} days left). Renewing adds 30 days to the end date.</p>`;
-  shell(heading('Subscription', 'Choose a plan and pay with bKash or Nagad. Plans start after the admin verifies your payment.') +
+  shell(heading('Subscription', 'Choose a plan and pay by mobile banking or bank transfer. Plans start after the admin verifies your payment.') +
     `<div class="two"><div class="card"><div class="row"><h2>${e(current.name)} plan</h2>${status(sub.status)}</div>${planState}
       <p>AI replies this month: <strong>${sub.ai_used} / ${sub.ai_limit}</strong></p><progress max="${sub.ai_limit}" value="${sub.ai_used}"></progress>
       ${sub.ai_remaining === 0 ? '<p class="notice warn">AI allowance used up. Customers still get catalogue replies.</p>' : ''}</div>
-    <div class="card"><h2>How payment works</h2><ol class="paysteps"><li>Pick a plan below.</li><li>Send the exact amount with bKash or Nagad (Send Money or Payment) to the number shown.</li><li>Enter the number you paid from and the transaction ID (TrxID) from the confirmation SMS.</li><li>The admin verifies it, usually within a few hours, and your plan starts.</li></ol></div></div>
+    <div class="card"><h2>How payment works</h2><ol class="paysteps"><li>Pick a plan below.</li><li>Choose a payment method and send the exact amount to the account shown. Read the method's note.</li><li>Enter the number or account you paid from and the transaction ID or reference number.</li><li>The admin verifies it, usually within a few hours, and your plan starts.</li></ol></div></div>
     ${waiting ? `<div class="notice">Your payment of <strong>${money(waiting.amount_minor)}</strong> via ${e(waiting.method)} (TrxID ${e(waiting.trx_id)}) for the <strong>${e(waiting.plan)}</strong> plan is waiting for verification.</div>` : ''}
     <div class="plangrid">${planCards(plans, T.en, plan => {
       if (plan.id === 'free') return `<button class="secondary" disabled>${sub.effective_plan === 'free' ? 'Current plan' : 'Included'}</button>`;
@@ -509,28 +592,43 @@ function subscriptionPage() {
       `<tr><td>${e(new Date(p.created_at).toLocaleDateString('en-GB'))}</td><td>${e(p.plan)}</td><td>${money(p.amount_minor)}</td><td>${e(p.method)}</td><td>${e(p.sender)}</td><td>${e(p.trx_id)}</td><td>${status(p.status)}</td><td>${e(p.reason || '')}</td></tr>`))}</div>`);
   const openForm = planId => {
     const plan = plans.find(p => p.id === planId);
-    const numberFor = method => numbers[method] ? `<strong>${e(numbers[method])}</strong>` : '<em>not configured yet (admin: set PAYMENT_' + method.toUpperCase() + '_NUMBER in .env)</em>';
+    if (!methods.length) {
+      $('#payform').innerHTML = `<div class="card payform"><h2>Pay for ${e(plan.name)}: ${money(plan.price_minor)}</h2><p class="notice warn">Payment methods are not set up yet. Please contact the platform admin.</p></div>`;
+      return;
+    }
     $('#payform').innerHTML = `<div class="card payform"><h2>Pay for ${e(plan.name)}: ${money(plan.price_minor)}</h2>
       <form id="payment" class="formgrid" novalidate>
         <fieldset class="full methods"><legend>Payment method</legend>
-          <label class="inline"><input type="radio" name="method" value="bkash" checked> bKash: send to ${numberFor('bkash')}</label>
-          <label class="inline"><input type="radio" name="method" value="nagad"> Nagad: send to ${numberFor('nagad')}</label></fieldset>
-        <div><label for="sender">Number you paid from</label><input id="sender" name="sender" inputmode="tel" placeholder="01XXXXXXXXX" required></div>
-        <div><label for="trx">Transaction ID (TrxID)</label><input id="trx" name="trx_id" placeholder="e.g. 9A7B3C2D1E" required autocomplete="off"></div>
+          ${methods.map((m, i) => `<label class="inline"><input type="radio" name="method_id" value="${e(m.id)}" ${i === 0 ? 'checked' : ''}> ${e(m.name)}${m.kind === 'bank' ? ' (bank transfer)' : ''}</label>`).join('')}</fieldset>
+        <div class="full" id="methodinfo"></div>
+        <div><label for="sender" id="senderlabel"></label><input id="sender" name="sender" required></div>
+        <div><label for="trx" id="trxlabel"></label><input id="trx" name="trx_id" required autocomplete="off"></div>
         <div id="payerror" class="formerror full" role="alert"></div>
         <div class="full row"><button id="paysubmit">Submit for verification</button><button type="button" class="secondary" id="paycancel">Cancel</button></div>
       </form></div>`;
+    const show = () => {
+      const m = methods.find(x => x.id === new FormData($('#payment')).get('method_id'));
+      const bank = m.kind === 'bank';
+      $('#methodinfo').innerHTML = `<p>Send <strong>${money(plan.price_minor)}</strong> to:</p>${methodDetails(m)}`;
+      $('#senderlabel').textContent = bank ? 'Account you paid from (name or number)' : 'Number you paid from';
+      $('#sender').placeholder = bank ? 'e.g. Rahim Traders, A/C 1234' : '01XXXXXXXXX';
+      $('#sender').inputMode = bank ? 'text' : 'tel';
+      $('#trxlabel').textContent = bank ? 'Transaction or reference number' : 'Transaction ID (TrxID)';
+      $('#trx').placeholder = bank ? 'From your bank slip or app' : 'e.g. 9A7B3C2D1E';
+    };
+    $$('#payment input[name="method_id"]').forEach(r => { r.onchange = show; });
+    show();
     $('#paycancel').onclick = () => { $('#payform').innerHTML = ''; };
     $('#payment').onsubmit = async ev => {
       ev.preventDefault();
       const data = Object.fromEntries(new FormData(ev.target));
       try {
         $('#paysubmit').disabled = true;
-        await api('/portal/subscription/request', { plan: planId, method: data.method, sender: data.sender, trx_id: data.trx_id });
+        await api('/portal/subscription/request', { plan: planId, method_id: data.method_id, sender: data.sender, trx_id: data.trx_id });
         pendingPlan = null; toast('Payment submitted. The admin will verify it soon.'); await load();
       } catch (err) { $('#payerror').textContent = err.message; $('#paysubmit').disabled = false; }
     };
-    $('#sender').focus();
+    $('#payform').scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
   $$('[data-buy]').forEach(b => { b.onclick = () => openForm(b.dataset.buy); });
   if (pendingPlan && !waiting && plans.some(p => p.id === pendingPlan)) { openForm(pendingPlan); pendingPlan = null; }
@@ -655,11 +753,13 @@ async function adminRender() {
     }
     if (page === 'Sellers') { await adminSellers(); return; }
     if (page === 'Payments') { await adminPayments(); return; }
+    if (page === 'Payment methods') { await adminPaymentMethods(); return; }
     const { accounts } = await api('/admin/accounts');
     shell(heading('Settings', 'Your admin account and all portal accounts.') +
       `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p></div>` + accountCards() +
       `<div class="card"><h2>Portal accounts</h2>${table(['Name', 'Email', 'Role'], accounts.map(a => `<tr><td>${e(a.name)}</td><td>${e(a.email)}</td><td>${status(a.role)}</td></tr>`))}
-      <p class="muted">Payment numbers shown to sellers come from the PAYMENT_BKASH_NUMBER and PAYMENT_NAGAD_NUMBER settings.</p></div>`);
+      <p class="muted">Payment details shown to sellers are managed on the <button class="link" data-goto="Payment methods">Payment methods</button> page.</p></div>`);
+    $$('[data-goto]').forEach(b => { b.onclick = () => { page = b.dataset.goto; render(); }; });
     bindAccountForms();
   } catch (err) { toast(err.message); }
 }
@@ -711,7 +811,7 @@ function bindManage(s) {
 
 async function adminPayments() {
   const { payments } = await api('/admin/payments' + (adminTab === 'all' ? '' : '?status=' + adminTab));
-  shell(heading('Payments', 'Check each TrxID in your bKash/Nagad merchant app before approving.') +
+  shell(heading('Payments', 'Check each transaction ID in your mobile banking or bank account before approving.') +
     `<div class="tabs" role="tablist">${['pending', 'approved', 'rejected', 'all'].map(tab => `<button role="tab" class="${tab === adminTab ? '' : 'secondary'}" aria-selected="${tab === adminTab}" data-tab="${tab}">${tab[0].toUpperCase() + tab.slice(1)}</button>`).join('')}</div>
     <div class="card">${table(['Date', 'Seller', 'Plan', 'Amount', 'Method', 'Paid from', 'TrxID', 'Status', ''], payments.map(p =>
       `<tr><td>${e(new Date(p.created_at).toLocaleString('en-GB'))}</td><td>${e(p.seller_name)}<br><small>${e(p.seller_email)}</small></td><td>${e(p.plan)}</td><td>${money(p.amount_minor)}</td><td>${e(p.method)}</td><td>${e(p.sender)}</td><td><code>${e(p.trx_id)}</code></td><td>${status(p.status)}${p.reason ? `<br><small>${e(p.reason)}</small>` : ''}</td>
@@ -723,6 +823,67 @@ async function adminPayments() {
     if (decision === 'reject') { reason = prompt('Reason shown to the seller (e.g. "TrxID not found"):'); if (!reason) return; }
     else if (!confirm('Approve this payment? The plan starts immediately.')) return;
     try { await api(`/admin/payments/${id}/${decision}`, { reason }); toast(decision === 'approve' ? 'Payment approved, plan activated' : 'Payment rejected'); adminPayments(); } catch (err) { toast(err.message); }
+  }; });
+}
+
+// Details of one payment method, as sellers see them.
+function methodDetails(m) {
+  const rows = m.kind === 'bank'
+    ? [['Bank', m.name], ['Account name', m.account_name], ['Account number', m.account_number], ['Branch', m.branch], ['District', m.district]]
+    : [['Method', m.name], ['Account number', m.account_number], ...(m.account_name ? [['Account name', m.account_name]] : [])];
+  return `<dl class="methoddetails">${rows.map(([k, v]) => `<dt>${e(k)}</dt><dd>${e(v)}</dd>`).join('')}</dl>` +
+    (m.note ? `<p class="notice methodnote"><strong>Note:</strong> ${e(m.note)}</p>` : '');
+}
+
+async function adminPaymentMethods() {
+  const { methods } = await api('/admin/payment-methods');
+  const where = m => m.kind === 'bank' ? `${e(m.account_name)}<br><small>${e(m.branch)}, ${e(m.district)}</small>` : e(m.account_name || '—');
+  shell(heading('Payment methods', 'How sellers can pay for a plan. Sellers see the details and the note when they choose a method.') +
+    `<div class="card"><div class="row"><h2>Methods</h2><div class="row"><button class="secondary" id="addbank">+ Add bank account</button><button id="addmobile">+ Add mobile banking</button></div></div>
+    <div id="methodeditor"></div>
+    ${table(['Type', 'Name', 'Account number', 'Account name / branch', 'Note', 'Shown to sellers', ''], methods.map(m =>
+      `<tr><td>${m.kind === 'bank' ? 'Bank' : 'Mobile banking'}</td><td><strong>${e(m.name)}</strong></td><td>${e(m.account_number)}</td><td>${where(m)}</td><td class="replytext">${e(m.note || '—')}</td><td>${status(m.active ? 'shown' : 'hidden')}</td>
+      <td class="actions"><button class="secondary" data-editmethod="${e(m.id)}">Edit</button><button class="danger" data-delmethod="${e(m.id)}">Delete</button></td></tr>`))}
+    <p class="muted">Deleting or editing a method does not change payments already submitted.</p></div>`);
+
+  const form = (m) => {
+    const bank = m.kind === 'bank';
+    $('#methodeditor').innerHTML = `<form id="methodform" class="card replyform"><h3>${m.id ? 'Edit' : 'New'} ${bank ? 'bank account' : 'mobile banking method'}</h3>
+      <div class="formgrid">
+      ${bank ? `
+        <div><label for="pm-name">Bank name</label><input id="pm-name" name="name" required maxlength="100" placeholder="e.g. Dutch-Bangla Bank" value="${e(m.name || '')}"></div>
+        <div><label for="pm-aname">Account name</label><input id="pm-aname" name="account_name" required maxlength="100" value="${e(m.account_name || '')}"></div>
+        <div><label for="pm-number">Account number</label><input id="pm-number" name="account_number" required maxlength="34" value="${e(m.account_number || '')}"></div>
+        <div><label for="pm-branch">Branch name</label><input id="pm-branch" name="branch" required maxlength="100" value="${e(m.branch || '')}"></div>
+        <div><label for="pm-district">District</label><input id="pm-district" name="district" required maxlength="60" value="${e(m.district || '')}"></div>` : `
+        <div><label for="pm-name">Method name</label><input id="pm-name" name="name" required maxlength="60" list="mobilenames" placeholder="bKash, Nagad, Rocket…" value="${e(m.name || '')}">
+          <datalist id="mobilenames"><option value="bKash"><option value="Nagad"><option value="Rocket"><option value="Upay"><option value="Tap"><option value="OK Wallet"></datalist></div>
+        <div><label for="pm-number">Account number</label><input id="pm-number" name="account_number" required maxlength="25" inputmode="tel" placeholder="01XXXXXXXXX" value="${e(m.account_number || '')}"></div>
+        <div><label for="pm-aname">Account name (optional)</label><input id="pm-aname" name="account_name" maxlength="100" value="${e(m.account_name || '')}"></div>`}
+      <div class="full"><label for="pm-note">Note for sellers (optional)</label><textarea id="pm-note" name="note" rows="3" maxlength="500" placeholder="e.g. Use Send Money, not Cash Out. Write your shop name in the reference.">${e(m.note || '')}</textarea></div>
+      <label class="inline full"><input type="checkbox" name="active" ${m.active === false ? '' : 'checked'}> Show this method to sellers</label>
+      </div>
+      <div id="methoderror" class="formerror" role="alert"></div>
+      <div class="row"><button type="button" class="secondary" id="methodcancel">Cancel</button><button>Save payment method</button></div></form>`;
+    $('#methodcancel').onclick = () => { $('#methodeditor').innerHTML = ''; };
+    $('#methodform').onsubmit = async ev => {
+      ev.preventDefault();
+      const f = Object.fromEntries(new FormData(ev.target));
+      const body = { kind: m.kind, name: f.name, account_number: f.account_number, account_name: f.account_name || '', note: f.note || '', active: Boolean(f.active) };
+      if (bank) Object.assign(body, { branch: f.branch, district: f.district });
+      if (m.id) body.id = m.id;
+      try { await api('/admin/payment-methods', body); toast('Payment method saved'); adminPaymentMethods(); }
+      catch (err) { $('#methoderror').textContent = err.message; }
+    };
+    $('#pm-name').focus();
+  };
+  $('#addmobile').onclick = () => form({ kind: 'mobile' });
+  $('#addbank').onclick = () => form({ kind: 'bank' });
+  $$('[data-editmethod]').forEach(b => { b.onclick = () => form(methods.find(m => m.id === b.dataset.editmethod)); });
+  $$('[data-delmethod]').forEach(b => { b.onclick = async () => {
+    const m = methods.find(x => x.id === b.dataset.delmethod);
+    if (!confirm(`Delete ${m.name}? Sellers will no longer see it. Past payments are not changed.`)) return;
+    try { await api('/admin/payment-methods/' + m.id, undefined, 'DELETE'); toast('Payment method deleted'); adminPaymentMethods(); } catch (err) { toast(err.message); }
   }; });
 }
 

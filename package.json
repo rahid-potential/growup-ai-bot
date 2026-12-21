@@ -15,12 +15,14 @@
     "chat": "node scripts/chat.mjs",
     "seller": "node scripts/seller.mjs",
     "test": "node --test --test-concurrency=1 test/*.test.mjs",
-    "demo": "node scripts/demo.mjs"
+    "demo": "node scripts/demo.mjs",
+    "test:email": "node --env-file=.env scripts/test-email.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
     "@electric-sql/pglite": "0.5.17",
     "@vercel/functions": "3.11.3",
+    "nodemailer": "^10.6.10",
     "pg": "8.23.1"
   },
   "devDependencies": {

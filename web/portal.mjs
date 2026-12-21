@@ -6,7 +6,7 @@
  * core bot API, and exposes subscription (manual bKash/Nagad TrxID) and admin controls.
  */
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { createApp } from '../src/server.mjs';
 import { databaseConfig, isProduction, messengerConfig } from '../src/config.mjs';
 import { createVault, hash, readBody, createLimiter } from '../src/security.mjs';
@@ -35,7 +35,28 @@ function productionOrigin(env) {
  * `database` overrides the configured database (tests use {} for an in-memory one).
  * @returns {Promise<{handler: Function, core: object, production: boolean, publicOrigin: string|null, port: number, close: Function}>}
  */
-export async function createPortal(env = process.env, { database } = {}) {
+/**
+ * Sends the password-reset email. Gmail SMTP when SMTP_USER and SMTP_PASS (a Google app password) are set;
+ * on a local computer without them the code is printed in the terminal; online without them reset is off.
+ */
+function defaultMailer(env, production) {
+  const user = String(env.SMTP_USER || '').trim(), pass = String(env.SMTP_PASS || '').replace(/\s+/g, '');
+  if (user && pass) {
+    let transport = null;
+    return async message => {
+      if (!transport) {
+        const nodemailer = (await import('nodemailer')).default;
+        transport = nodemailer.createTransport({ service: 'gmail', auth: { user, pass } });
+      }
+      await transport.sendMail({ from: env.MAIL_FROM || `GrowUp AI <${user}>`, ...message });
+    };
+  }
+  // Local computer only: the subject carries the code, so it is printed for testing.
+  if (!production) return async message => { console.log(`[local email to ${message.to}] ${message.subject}`); };
+  return null;
+}
+
+export async function createPortal(env = process.env, { database, mailer } = {}) {
   const production = isProduction(env);
   const vault = createVault(env.DATA_KEY);
   const publicOrigin = production ? productionOrigin(env) : null;
@@ -58,6 +79,20 @@ export async function createPortal(env = process.env, { database } = {}) {
   // Merchant numbers shown to sellers on the payment form.
   const merchantNumber = value => (/^01[3-9]\d{8}$/.test(String(value || '')) ? value : null);
   const paymentNumbers = { bkash: merchantNumber(env.PAYMENT_BKASH_NUMBER), nagad: merchantNumber(env.PAYMENT_NAGAD_NUMBER) };
+  // Once: turn the older PAYMENT_BKASH_NUMBER / PAYMENT_NAGAD_NUMBER settings into payment methods the admin can edit.
+  if (!await db.one("SELECT 1 AS x FROM metadata WHERE key='payment_methods_seeded'")) {
+    await store.transaction(async () => {
+      await db.lock('payment-methods-seed');
+      if (await db.one("SELECT 1 AS x FROM metadata WHERE key='payment_methods_seeded'")) return;
+      for (const [name, number] of [['bKash', paymentNumbers.bkash], ['Nagad', paymentNumbers.nagad]]) {
+        if (number) await store.savePaymentMethod({ kind: 'mobile', name, account_number: number, note: 'Use Send Money and keep the TrxID from the confirmation SMS.' });
+      }
+      await db.run("INSERT INTO metadata(key,value) VALUES('payment_methods_seeded','1') ON CONFLICT (key) DO NOTHING");
+    });
+  }
+  const sendMail = mailer === undefined ? defaultMailer(env, production) : mailer;
+  const RESET_CODE_MS = 10 * 60 * 1000, RESET_TOKEN_MS = 15 * 60 * 1000, RESET_RESEND_MS = 60 * 1000, RESET_TRIES = 5;
+  const resetEmailLimit = createLimiter(5, 60 * 60 * 1000); // codes per email per hour (per server instance)
 
   const loginLimit = createLimiter(25);                       // per client IP per minute
   const accountLimit = createLimiter(10, 15 * 60 * 1000);     // per email per 15 minutes
@@ -201,6 +236,12 @@ export async function createPortal(env = process.env, { database } = {}) {
       for (const row of rows) if (await store.tenant(row.tenant)) sellers.push(await sellerRow(row));
       return send(res, 200, { sellers });
     }
+    if (path === '/admin/payment-methods') {
+      if (method === 'GET') return send(res, 200, { methods: await store.listPaymentMethods() });
+      if (method === 'POST') return send(res, 200, { method: await store.savePaymentMethod(body) });
+    }
+    const paymentMethod = /^\/admin\/payment-methods\/([a-f0-9-]{36})$/.exec(path);
+    if (paymentMethod && method === 'DELETE') return send(res, 200, await store.deletePaymentMethod(paymentMethod[1]));
     if (path === '/admin/payments' && method === 'GET') {
       const status = url.searchParams.get('status') || null;
       const names = Object.fromEntries((await db.all("SELECT tenant,name,email FROM portal_accounts WHERE role='seller'")).map(r => [r.tenant, r]));
@@ -248,7 +289,8 @@ export async function createPortal(env = process.env, { database } = {}) {
     if (path === '/portal/health') return send(res, 200, await (await fetch(base + '/health')).json());
     if (path === '/portal/subscription' && method === 'GET') {
       const payments = (await store.listPayments({ tenantId: a.tenant })).map(p => ({ ...p, sender: maskPhone(p.sender) }));
-      return send(res, 200, { subscription, plans: publicPlans(), payments, payment_numbers: paymentNumbers });
+      const methods = (await store.listPaymentMethods({ activeOnly: true })).map(({ active, created_at, ...m }) => m);
+      return send(res, 200, { subscription, plans: publicPlans(), payments, payment_methods: methods });
     }
     if (path === '/portal/subscription/request' && method === 'POST') {
       const payment = await store.requestPayment(a.tenant, body);
@@ -335,6 +377,85 @@ export async function createPortal(env = process.env, { database } = {}) {
     return send(res, 200, { name: a.name, role: a.role, email: next });
   }
 
+  // ---- Forgot password: 6-digit code by email -> confirm the code -> set a new password ----
+  const sameHex = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length &&
+    timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  const codeHash = (email, code) => vault.fingerprint(String(code), `password-reset:${email}`);
+  const RESET_SENT = 'If an account exists for this email, we sent a 6-digit code to it. The code works for 10 minutes.';
+
+  async function handleForgot(req, res, path, body) {
+    loginLimit(clientIp(req));
+    const email = String(body.email || '').trim().toLowerCase();
+    if (!/^\S+@\S+\.\S+$/.test(email) || email.length > 150) fail(400, 'Enter your full email address');
+    const now = Date.now();
+
+    if (path === '/auth/forgot') {
+      if (!sendMail) fail(503, 'Password reset by email is not set up yet. Contact the platform admin.');
+      const row = await db.one('SELECT email FROM portal_accounts WHERE email=?', [email]);
+      // Same answer whether or not the email has an account, so the form cannot be used to find accounts.
+      if (!row) return send(res, 200, { status: 'sent', message: RESET_SENT });
+      const previous = await db.one('SELECT sent_at FROM password_resets WHERE email=?', [email]);
+      if (previous && now - Number(previous.sent_at) < RESET_RESEND_MS) return send(res, 200, { status: 'sent', message: RESET_SENT });
+      resetEmailLimit(email);
+      const code = String(randomInt(0, 1000000)).padStart(6, '0');
+      await db.run(`INSERT INTO password_resets(email,code_hash,code_expires,attempts,token_hash,token_expires,sent_at) VALUES(?,?,?,0,NULL,NULL,?)
+        ON CONFLICT (email) DO UPDATE SET code_hash=excluded.code_hash, code_expires=excluded.code_expires, attempts=0,
+        token_hash=NULL, token_expires=NULL, sent_at=excluded.sent_at`, [email, codeHash(email, code), now + RESET_CODE_MS, now]);
+      try {
+        await sendMail({
+          to: email,
+          subject: `${code} is your GrowUp AI password reset code`,
+          text: `Your GrowUp AI password reset code is ${code}.\nIt works for 10 minutes. If you did not ask to reset your password, ignore this email; your password stays the same.\n\n` +
+            `আপনার GrowUp AI পাসওয়ার্ড রিসেট কোড: ${code}\nকোডটি ১০ মিনিট কাজ করবে। আপনি অনুরোধ না করলে এই ইমেইলটি উপেক্ষা করুন।`,
+        });
+      } catch (error) {
+        await db.run('DELETE FROM password_resets WHERE email=?', [email]);
+        console.error(`Password reset email failed: ${error?.message}`);
+        fail(503, 'We could not send the email right now. Please try again in a few minutes.');
+      }
+      return send(res, 200, { status: 'sent', message: RESET_SENT });
+    }
+
+    const row = await db.one('SELECT * FROM password_resets WHERE email=?', [email]);
+    if (path === '/auth/forgot/verify') {
+      const code = String(body.code || '').replace(/\s+/g, '');
+      if (!/^\d{6}$/.test(code)) fail(400, 'Enter the 6-digit code from the email');
+      const wrong = 'The code is wrong or has expired. Check the email or ask for a new code.';
+      if (!row || !row.code_hash || Number(row.code_expires) < now) fail(400, wrong);
+      if (!sameHex(codeHash(email, code), row.code_hash)) {
+        // Every wrong try counts; after five the code stops working.
+        if (row.attempts + 1 >= RESET_TRIES) {
+          await db.run("UPDATE password_resets SET code_hash='', attempts=? WHERE email=?", [row.attempts + 1, email]);
+          fail(400, 'Too many wrong codes. Ask for a new code.');
+        }
+        await db.run('UPDATE password_resets SET attempts=attempts+1 WHERE email=?', [email]);
+        fail(400, wrong);
+      }
+      const token = randomHex();
+      await db.run("UPDATE password_resets SET code_hash='', token_hash=?, token_expires=? WHERE email=?", [hash(token), now + RESET_TOKEN_MS, email]);
+      return send(res, 200, { status: 'verified', reset_token: token });
+    }
+
+    if (path === '/auth/forgot/reset') {
+      if (!row || !row.token_hash || Number(row.token_expires) < now || !sameHex(hash(String(body.reset_token || '')), row.token_hash)) {
+        fail(400, 'This reset has expired. Start again with Forgot password.');
+      }
+      const next = String(body.new_password ?? '');
+      if (next.length < 12 || next.length > 128) fail(400, 'New password must be 12–128 characters');
+      const account = await db.one('SELECT email,tenant FROM portal_accounts WHERE email=?', [email]);
+      if (!account) fail(400, 'This reset has expired. Start again with Forgot password.');
+      const salt = randomHex();
+      await store.transaction(async () => {
+        await db.run('UPDATE portal_accounts SET salt=?, password=? WHERE email=?', [salt, passwordHash(next, salt), email]);
+        await db.run('DELETE FROM portal_sessions WHERE email=?', [email]); // sign out every device
+        await db.run('DELETE FROM password_resets WHERE email=?', [email]);
+        if (account.tenant) await store.audit(account.tenant, 'portal_password_reset_by_email', account.tenant);
+      });
+      return send(res, 200, { status: 'changed' });
+    }
+    fail(404, 'Not found');
+  }
+
   /** Facebook Messenger webhook: passed through unchanged; the core API checks Meta's signature. */
   async function messengerWebhook(req, res, url) {
     const init = { method: req.method, headers: {} };
@@ -389,6 +510,10 @@ export async function createPortal(env = process.env, { database } = {}) {
       if (path === '/auth/login' || path === '/auth/register') {
         if (method !== 'POST') fail(405, 'Method not allowed');
         return await handleAuth(req, res, path, body);
+      }
+      if (path.startsWith('/auth/forgot')) {
+        if (method !== 'POST') fail(405, 'Method not allowed');
+        return await handleForgot(req, res, path, body);
       }
       const a = await account(req);
       if (!a) fail(401, 'Sign in required');

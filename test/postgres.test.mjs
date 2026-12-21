@@ -57,7 +57,8 @@ test('Postgres wire protocol (pg driver): schema, BYTEA/BIGINT, idempotency, loc
   assert.equal(typeof sub.ai_used, 'number');
   await s.setPlan(seller.tenant.id, 'pro', 30);
   assert.equal(typeof (await s.subscription(seller.tenant.id)).expires_at, 'number', 'BIGINT parsed as number');
-  const pay = await s.requestPayment(seller.tenant.id, { plan: 'basic', method: 'nagad', trx_id: 'WIRE12345', sender: '01811111111' });
+  const nagad = await s.savePaymentMethod({ kind: 'mobile', name: 'Nagad', account_number: '01811111110' });
+  const pay = await s.requestPayment(seller.tenant.id, { plan: 'basic', method_id: nagad.id, trx_id: 'WIRE12345', sender: '01811111111' });
   const both = await Promise.allSettled([s.decidePayment(pay.id, 'approve'), s.decidePayment(pay.id, 'approve')]);
   assert.deepEqual(both.map(b => b.status).sort(), ['fulfilled', 'rejected'], 'payment approved exactly once');
   assert.deepEqual(await s.sellerStats(seller.tenant.id), { products: 1, orders: 2, conversations: 2 });

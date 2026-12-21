@@ -256,3 +256,13 @@ td.actions { display: table-cell }
 td.actions button { margin: 0 6px 4px 0 }
 td.actions button:last-child { margin-right: 0 }
 @media (min-width: 851px) { td, th { padding: 12px 8px } }
+
+/* Payment method details (admin page and seller payment form) */
+.methoddetails { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0 0 12px; padding: 14px 16px; background: #f5f8f6; border: 1px solid var(--line); border-radius: 12px }
+.methoddetails dt { font-size: 13px; color: var(--muted); font-weight: 650 }
+.methoddetails dd { margin: 0; font-weight: 650; overflow-wrap: anywhere }
+.methodnote { white-space: pre-wrap }
+.pill-shown { background: var(--brand-soft); color: #08694f }
+.pill-hidden { background: #eef0ef; color: #5f7369 }
+.right { text-align: right; margin: 8px 0 0 }
+@media (max-width: 520px) { .methoddetails { grid-template-columns: 1fr; gap: 2px } .methoddetails dd { margin-bottom: 8px } }
