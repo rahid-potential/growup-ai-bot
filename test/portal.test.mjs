@@ -7,12 +7,12 @@ import { createPortal } from '../web/portal.mjs';
 const HOST = 'portal-test.example', ORIGIN = `https://${HOST}`;
 
 // Production-mode portal (HTTPS host/origin rules, __Host- cookies) on an in-memory database.
-async function portalFixture(t, { extraEnv = {}, graphFetch } = {}) {
+async function portalFixture(t, { extraEnv = {}, graphFetch, aiFetch } = {}) {
   const adminPassword = randomBytes(12).toString('base64url');
   const env = { NODE_ENV: 'production', PUBLIC_URL: ORIGIN, DATA_KEY: randomBytes(32).toString('base64'),
     ADMIN_EMAIL: 'admin@portal-test.example', ADMIN_PASSWORD: adminPassword, ...extraEnv };
   const mail = []; // emails the portal "sent"
-  const portal = await createPortal(env, { database: {}, graphFetch, mailer: async message => { mail.push(message); } });
+  const portal = await createPortal(env, { database: {}, graphFetch, aiFetch, mailer: async message => { mail.push(message); } });
   const server = createServer(portal.handler);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.close(); await portal.close(); });
@@ -265,4 +265,49 @@ test('sellers can send a test Messenger message without Facebook set up', async 
   assert.ok(r.json.reply.length > 0);
   const again = await f.call('/portal/messenger/test', { cookie: seller, body: { text: '/catalog', sender_id: r.json.sender_id } });
   assert.equal(again.json.sender_id, r.json.sender_id);
+});
+
+test('admin AI providers: keys are write-only and encrypted; sellers control the moderator', async (t) => {
+  const seen = [];
+  const aiFetch = async (url, init) => {
+    seen.push({ url, auth: init.headers.Authorization });
+    if (init.headers.Authorization === 'Bearer sk-bad-key-0000000000') return new Response('{}', { status: 401 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
+  };
+  const f = await portalFixture(t, { aiFetch });
+  const admin = (await f.login(f.adminEmail, f.adminPassword)).cookie;
+  const seller = (await f.call('/auth/register', { body: { name: 'AI Shop', email: 'ai@shop.example', password: 'seller-password-1' } })).cookie;
+  assert.equal((await f.call('/admin/ai', { cookie: seller })).status, 404);
+
+  assert.equal((await f.call('/admin/ai', { cookie: admin, body: { provider: 'openai', enabled: true } })).status, 400, 'no key yet');
+  assert.equal((await f.call('/admin/ai', { cookie: admin, body: { provider: 'openai', api_key: 'sk-test-key-1234567890', enabled: true } })).status, 400, 'model needed');
+  const saved = await f.call('/admin/ai', { cookie: admin, body: { provider: 'openai', api_key: 'sk-test-key-1234567890', model: 'gpt-test', position: 1, enabled: true } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.json));
+  assert.equal(saved.json.provider.key_hint, '••••7890');
+  const list = await f.call('/admin/ai', { cookie: admin });
+  assert.equal(JSON.stringify(list.json).includes('sk-test-key'), false, 'the key is never returned');
+  const row = await f.portal.core.store.db.one("SELECT key_enc FROM ai_providers WHERE provider='openai'");
+  assert.equal(row.key_enc.includes('sk-test'), false, 'the key is encrypted');
+  // Saving again without a key keeps the old key.
+  await f.call('/admin/ai', { cookie: admin, body: { provider: 'openai', model: 'gpt-test-2', position: 1, enabled: true } });
+  assert.equal((await f.call('/admin/ai', { cookie: admin })).json.providers.find(p => p.provider === 'openai').key_hint, '••••7890');
+
+  const check = await f.call('/admin/ai/test', { cookie: admin, body: { provider: 'openai' } });
+  assert.equal(check.json.ok, true);
+  assert.equal(seen.at(-1).auth, 'Bearer sk-test-key-1234567890');
+  await f.call('/admin/ai', { cookie: admin, body: { provider: 'openai', api_key: 'sk-bad-key-0000000000', model: 'gpt-test', position: 1, enabled: true } });
+  const bad = await f.call('/admin/ai/test', { cookie: admin, body: { provider: 'openai' } });
+  assert.deepEqual([bad.json.ok, bad.json.message], [false, 'Not working: the API key was refused.']);
+
+  // The seller sees the provider name (not the key) and can switch the moderator off and add notes.
+  const mine = (await f.call('/portal/ai', { cookie: seller })).json;
+  assert.deepEqual([mine.ai_moderator, mine.ai_ready, mine.providers], [true, true, ['ChatGPT (OpenAI)']]);
+  const updated = await f.call('/portal/ai', { cookie: seller, body: { ai_moderator: false, instructions: 'Banglish e bhodro vabe kotha bolben.' } });
+  assert.deepEqual(updated.json, { ai_moderator: false, instructions: 'Banglish e bhodro vabe kotha bolben.' });
+  assert.equal((await f.call('/portal/ai', { cookie: seller, body: { instructions: 'x'.repeat(1001) } })).status, 400);
+
+  assert.equal((await f.call('/admin/ai/openai', { cookie: admin, method: 'DELETE' })).status, 200);
+  const after = (await f.call('/admin/ai', { cookie: admin })).json.providers.find(p => p.provider === 'openai');
+  assert.deepEqual([after.has_key, after.enabled], [false, false]);
+  assert.equal((await f.call('/portal/ai', { cookie: seller })).json.ai_ready, false);
 });

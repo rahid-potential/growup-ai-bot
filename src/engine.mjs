@@ -5,7 +5,7 @@
  */
 const STAGES = new Set(['browse', 'name', 'phone', 'address', 'confirm', 'human']);
 const DIGITS = '০১২৩৪৫৬৭৮৯';
-const MAX_QUANTITY = 20;
+export const MAX_QUANTITY = 20;
 
 export function normalizeDigits(value) {
   return String(value).replace(/[০-৯]/g, digit => String(DIGITS.indexOf(digit)));
@@ -20,17 +20,22 @@ const GREETING = /^(?:hi|hello|hey|start|salam|assalamu[ -]?alaikum|হাই|�
 const ACKNOWLEDGEMENT = /^(?:thanks?(?: you)?|thank u|thx|ty|ok(?:ay|k)?|fine|great|nice|got it|accha|acha|achha|thik ache|ধন্যবাদ|ঠিক আছে|আচ্ছা|👍)[!.\s]*$/iu;
 const HUMAN_REQUEST = /^(?:human|agent|seller|talk to (?:a |the )?(?:human|seller)|মানুষ|বিক্রেতা)$/i;
 const COD_QUESTION = /^(?:cod|cash on delivery|payment|ক্যাশ অন ডেলিভারি|পেমেন্ট)[?!.\s]*$/i;
+// "I was looking for a product" without saying which one.
+const VAGUE_PRODUCT_REQUEST = /(?:\bkhuj\w*|\bkhoj\w*|looking for|want to buy|wanna buy|\bkinbo\b|\bkinte\b|\bkinmu\b|ekta jinis|kichu kin\w*|product lagbe|খুঁজ|খোঁজ|কিনতে|কিনব|একটা জিনিস|কিছু কিন)/iu;
 const isDeliveryQuestion = raw => /(?:delivery|shipping|ডেলিভারি)/iu.test(raw) && /(?:charge|fee|cost|koto|dam|খরচ|চার্জ|কত)/iu.test(raw);
 
 /** True only for free-text questions in the browse stage: the one place Claude may write the reply. */
-export function needsAi(text, state, rules = []) {
+export function needsAi(text, state, rules = [], products = null) {
   const stage = state && STAGES.has(state.stage) ? state.stage : 'browse';
   const raw = String(text ?? '').trim();
   if (stage !== 'browse' || !raw || raw.startsWith('/') || matchRule(raw, rules)) return false;
+  if (Array.isArray(products) && isVagueProductRequest(raw, products)) return false;
   return !GREETING.test(raw) && !ACKNOWLEDGEMENT.test(raw) && !HUMAN_REQUEST.test(raw) &&
     !COD_QUESTION.test(raw) && !isDeliveryQuestion(raw);
 }
-const amount = value => `BDT ${(value / 100).toFixed(2)}`;
+export const amount = value => `BDT ${(value / 100).toFixed(2)}`;
+/** A vague "looking for a product" message that names no catalogue product. */
+export const isVagueProductRequest = (raw, products) => VAGUE_PRODUCT_REQUEST.test(raw) && !lexicalMatches(raw, products).length;
 const choose = (language, english, bangla) => language === 'bn' ? bangla : english;
 /** A product the seller marked unavailable is never offered, even when it still has stock. */
 export const isAvailable = product => product?.available !== false;
@@ -69,6 +74,11 @@ export const DEFAULT_REPLIES = {
     label: 'Product marked unavailable',
     en: 'Sorry, {product} is not available right now. Send /human to ask the seller when it will be back.',
     bn: 'দুঃখিত, {product} এখন পাওয়া যাচ্ছে না। কবে পাওয়া যাবে জানতে /human লিখুন।',
+  },
+  ask_product: {
+    label: 'Customer is looking for a product but did not say which',
+    en: 'Sure, happy to help! Which product are you looking for? Tell me the name, colour or size. We have: {products}.',
+    bn: 'অবশ্যই, সাহায্য করতে পারলে ভালো লাগবে! কোন পণ্য খুঁজছেন? নাম, রং বা মাপ বলুন। আমাদের আছে: {products}।',
   },
   not_found: {
     label: 'Product not found',
@@ -111,7 +121,7 @@ export const DEFAULT_RULES = [
 ];
 
 function fill(template, vars) {
-  return template.replace(/\{(shop|delivery_fee|product)\}/g, (_, name) => vars[name] ?? '');
+  return template.replace(/\{(shop|delivery_fee|product|products)\}/g, (_, name) => vars[name] ?? '');
 }
 
 /** The first seller keyword rule (rules come newest first) whose keyword, a word or phrase, appears in the message, or null. */
@@ -146,7 +156,7 @@ function productWords(product) {
 }
 
 /** Explicit colour/size constraints must not silently become a different variant. */
-function attributeCompatible(text, product) {
+export function attributeCompatible(text, product) {
   const queryWords = new Set(words(text));
   const available = productWords(product);
   for (const group of [...COLOURS, ...SIZES]) {
@@ -155,7 +165,7 @@ function attributeCompatible(text, product) {
   return true;
 }
 
-function lexicalMatches(text, products) {
+export function lexicalMatches(text, products) {
   const query = normalize(text);
   const queryWords = words(text).filter(word => !STOP_WORDS.has(word) && !/^\d+$/.test(word));
   const scored = products.map(product => {
@@ -193,6 +203,18 @@ function listItems(products, language) {
   return [...visible, footer(visible.length)].join('\n');
 }
 
+/** Checkout field checks, shared by the step-by-step checkout and the AI moderator. */
+export const validName = raw => /^[\p{L}\p{M} .'-]{2,100}$/u.test(raw) && /\p{L}/u.test(raw);
+export function normalizePhone(raw) {
+  let phone = normalizeDigits(String(raw)).replace(/[\s()-]/g, '');
+  if (phone.startsWith('+880')) phone = '0' + phone.slice(4);
+  else if (phone.startsWith('880')) phone = '0' + phone.slice(3);
+  return /^01[3-9]\d{8}$/.test(phone) ? phone : null;
+}
+export const validAddress = raw => raw.length >= 10 && raw.length <= 300 && !/[\u0000-\u001f\u007f]/u.test(raw) && !raw.startsWith('/');
+/** Distinct product names for "we have: ..." (no prices). */
+export const productNames = products => [...new Set(products.filter(isAvailable).map(p => p.name))].slice(0, 6).join(', ');
+
 function help(language) {
   return choose(language,
     'I’m this shop’s automated assistant. I can help with products and cash-on-delivery order requests.\n' +
@@ -206,7 +228,8 @@ function help(language) {
   );
 }
 
-function summary(state, product, language) {
+/** The order summary. mode 'chat' asks for a plain yes instead of the /confirm command (AI moderator). */
+export function summary(state, product, language, mode = 'command') {
   const cart = state.cart;
   const total = cart.unit_price_minor * cart.quantity + cart.delivery_fee_minor;
   return choose(language,
@@ -215,19 +238,21 @@ function summary(state, product, language) {
     `Delivery: ${amount(cart.delivery_fee_minor)}\nTotal: ${amount(total)}\n` +
     `Payment: cash on delivery\nName: ${state.customer.name}\nPhone: ${state.customer.phone}\n` +
     `Address: ${state.customer.address}\n` +
-    'Send /confirm to submit these details to the seller, or /cancel to discard them. ' +
+    (mode === 'chat' ? 'Reply "yes" to send this order request to the seller, or tell me what to change. '
+      : 'Send /confirm to submit these details to the seller, or /cancel to discard them. ') +
     'Seller approval is required. Stock is not reserved and no payment is taken here.',
     `আপনার অনুরোধটি যাচাই করুন:\n${product.name} (${product.variant})\nSKU: ${cart.sku}\n` +
     `পরিমাণ: ${cart.quantity}\nএকক মূল্য: ${amount(cart.unit_price_minor)}\n` +
     `ডেলিভারি: ${amount(cart.delivery_fee_minor)}\nমোট: ${amount(total)}\n` +
     `পেমেন্ট: ক্যাশ অন ডেলিভারি\nনাম: ${state.customer.name}\nফোন: ${state.customer.phone}\n` +
     `ঠিকানা: ${state.customer.address}\n` +
-    'বিক্রেতার কাছে এই তথ্য পাঠাতে /confirm লিখুন। বাতিল করতে /cancel লিখুন। ' +
+    (mode === 'chat' ? 'অর্ডারের অনুরোধ বিক্রেতার কাছে পাঠাতে "হ্যাঁ" লিখুন, অথবা কী বদলাতে হবে বলুন। '
+      : 'বিক্রেতার কাছে এই তথ্য পাঠাতে /confirm লিখুন। বাতিল করতে /cancel লিখুন। ') +
     'বিক্রেতার অনুমোদন প্রয়োজন। পণ্য সংরক্ষিত হয়নি এবং এখানে কোনো পেমেন্ট নেওয়া হচ্ছে না।'
   );
 }
 
-function freshState(language) {
+export function freshState(language) {
   return { stage: 'browse', language, unknown_count: 0 };
 }
 
@@ -242,7 +267,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
   if (current.stage === 'browse' && /[\u0980-\u09ff]/u.test(raw)) current.language = 'bn';
   let language = current.language;
   const answer = reply => ({ reply, state: current });
-  const vars = { shop: tenant?.name ?? '', delivery_fee: amount(tenant?.delivery_fee_minor ?? 0) };
+  const vars = { shop: tenant?.name ?? '', delivery_fee: amount(tenant?.delivery_fee_minor ?? 0), products: productNames(products) };
   // The seller's own wording when they saved one for this language, else the built-in text.
   const say = (key, extra = {}) => fill(replies?.[key]?.[language] || DEFAULT_REPLIES[key][language], { ...vars, ...extra });
 
@@ -292,7 +317,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
   }
 
   if (current.stage === 'name') {
-    if (!/^[\p{L}\p{M} .'-]{2,100}$/u.test(raw) || !/\p{L}/u.test(raw)) return answer(choose(language,
+    if (!validName(raw)) return answer(choose(language,
       'Please enter a name using 2–100 letters/spaces. Use /cancel to leave checkout.',
       '2–100 অক্ষরের একটি নাম লিখুন। অর্ডারের খসড়া বাদ দিতে /cancel লিখুন।'));
     current.customer.name = raw;
@@ -300,10 +325,8 @@ export function advanceConversation({ text, state, products = [], tenant, orders
     return answer(choose(language, 'What is your Bangladesh mobile number? Use 01XXXXXXXXX or +8801XXXXXXXXX.', 'আপনার বাংলাদেশের মোবাইল নম্বর লিখুন: 01XXXXXXXXX অথবা +8801XXXXXXXXX।'));
   }
   if (current.stage === 'phone') {
-    let phone = normalizeDigits(raw).replace(/[\s()-]/g, '');
-    if (phone.startsWith('+880')) phone = '0' + phone.slice(4);
-    else if (phone.startsWith('880')) phone = '0' + phone.slice(3);
-    if (!/^01[3-9]\d{8}$/.test(phone)) return answer(choose(language,
+    const phone = normalizePhone(raw);
+    if (!phone) return answer(choose(language,
       'Please enter a valid Bangladesh mobile-number format, such as 01XXXXXXXXX. I check the number format; ownership is not verified here.',
       'বাংলাদেশের সঠিক ফরম্যাটের মোবাইল নম্বর লিখুন: 01XXXXXXXXX। আমি নম্বরের ফরম্যাট যাচাই করি; এখানে নম্বরের মালিকানা যাচাই করা হয় না।'));
     current.customer.phone = phone;
@@ -311,7 +334,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
     return answer(choose(language, 'Please enter the delivery address, including area and city (10–300 characters).', 'এলাকা ও শহরসহ ডেলিভারির ঠিকানা লিখুন (10–300 অক্ষর)।'));
   }
   if (current.stage === 'address') {
-    if (raw.length < 10 || raw.length > 300 || /[\u0000-\u001f\u007f]/u.test(raw) || raw.startsWith('/')) return answer(choose(language,
+    if (!validAddress(raw)) return answer(choose(language,
       'Please provide a delivery address with area and city, using 10–300 characters.', 'এলাকা ও শহরসহ 10–300 অক্ষরের ডেলিভারির ঠিকানা লিখুন।'));
     current.customer.address = raw;
     const product = products.find(item => item.sku === current.cart.sku);
@@ -359,6 +382,10 @@ export function advanceConversation({ text, state, products = [], tenant, orders
   if (ACKNOWLEDGEMENT.test(raw)) return answer(say('thanks'));
   if (isDeliveryQuestion(raw)) return answer(say('delivery'));
   if (COD_QUESTION.test(raw)) return answer(say('payment'));
+  if (isVagueProductRequest(raw, products)) {
+    current.unknown_count = 0;
+    return answer(say('ask_product'));
+  }
 
   const handoffNotice = choose(language,
     'I have passed the conversation to the seller and paused automated replies.',

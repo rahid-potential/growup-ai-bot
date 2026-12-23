@@ -11,6 +11,8 @@ import { createApp } from '../src/server.mjs';
 import { databaseConfig, isProduction, messengerConfig } from '../src/config.mjs';
 import { createVault, hash, readBody, createLimiter } from '../src/security.mjs';
 import { facebookLoginUrl, pagesFromLoginCode, setPageSubscription } from '../src/messenger.mjs';
+import { callModel, PROVIDERS } from '../src/ai-providers.mjs';
+import { TOOLS } from '../src/agent.mjs';
 import { seedDemoShop } from '../src/demo.mjs';
 import { publicPlans } from '../src/plans.mjs';
 import { MAX_IMAGE_REQUEST_BYTES } from '../src/images.mjs';
@@ -57,7 +59,7 @@ function defaultMailer(env, production) {
   return null;
 }
 
-export async function createPortal(env = process.env, { database, mailer, graphFetch } = {}) {
+export async function createPortal(env = process.env, { database, mailer, graphFetch, aiFetch, aiClient } = {}) {
   const production = isProduction(env);
   const vault = createVault(env.DATA_KEY);
   const publicOrigin = production ? productionOrigin(env) : null;
@@ -72,6 +74,7 @@ export async function createPortal(env = process.env, { database, mailer, graphF
   const core = await createApp({
     database: database ?? databaseConfig(env), dataKey: env.DATA_KEY, aiEnabled: env.AI_ENABLED === 'true',
     modelKey: env.ANTHROPIC_API_KEY, model: env.ANTHROPIC_MODEL, messenger: messengerConfig(env),
+    ...(aiClient ? { aiClient } : {}), // tests and local checks only
   });
   await new Promise(resolve => core.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${core.server.address().port}`;
@@ -249,6 +252,24 @@ export async function createPortal(env = process.env, { database, mailer, graphF
       for (const row of rows) if (await store.tenant(row.tenant)) sellers.push(await sellerRow(row));
       return send(res, 200, { sellers });
     }
+    // ---- AI providers (keys are write-only: never returned, stored encrypted) ----
+    if (path === '/admin/ai' && method === 'GET') return send(res, 200, { providers: await store.listAiProviders() });
+    if (path === '/admin/ai' && method === 'POST') return send(res, 200, { provider: await store.saveAiProvider(body) });
+    if (path === '/admin/ai/test' && method === 'POST') {
+      const provider = String(body.provider || '');
+      if (!PROVIDERS[provider]) fail(400, 'Unknown AI provider');
+      const chosen = await store.aiProviderForCheck(provider);
+      try {
+        const out = await callModel({ ...chosen, ...(aiFetch ? { fetchImpl: aiFetch } : {}) }, {
+          system: 'This is a connection check. Reply with the single word OK.', transcript: [{ role: 'user', text: 'Connection check' }], tools: TOOLS.slice(0, 1),
+        });
+        return send(res, 200, { ok: true, message: `Working. The model answered${out.text ? '' : ' (with a tool call)'}.` });
+      } catch (error) {
+        return send(res, 200, { ok: false, message: `Not working: ${error?.name === 'ProviderError' ? error.message : 'request failed'}.` });
+      }
+    }
+    const aiKey = /^\/admin\/ai\/(anthropic|openai|gemini)$/.exec(path);
+    if (aiKey && method === 'DELETE') return send(res, 200, await store.deleteAiKey(aiKey[1]));
     if (path === '/admin/messenger' && method === 'GET') {
       return send(res, 200, { ...facebookStatus(), pages: await store.listMessengerPages() });
     }
@@ -311,6 +332,12 @@ export async function createPortal(env = process.env, { database, mailer, graphF
 
     if (path === '/portal/health') return send(res, 200, await (await fetch(base + '/health')).json());
     if (path.startsWith('/portal/messenger')) return await handleSellerMessenger(req, res, a, path, method, body);
+    if (path === '/portal/ai' && method === 'GET') {
+      const providers = (await store.listAiProviders()).filter(p => p.enabled && p.has_key).map(p => p.label);
+      const health = await (await fetch(base + '/health')).json();
+      return send(res, 200, { ...(await store.botSettings(a.tenant)), providers, ai_ready: health.ai_enabled });
+    }
+    if (path === '/portal/ai' && method === 'POST') return send(res, 200, await store.saveBotSettings(a.tenant, body));
     if (path === '/portal/subscription' && method === 'GET') {
       const payments = (await store.listPayments({ tenantId: a.tenant })).map(p => ({ ...p, sender: maskPhone(p.sender) }));
       const methods = (await store.listPaymentMethods({ activeOnly: true })).map(({ active, created_at, ...m }) => m);

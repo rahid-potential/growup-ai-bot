@@ -7,6 +7,7 @@ import { databaseConfig, messengerConfig } from './config.mjs';
 import { AppError, cleanText, createLimiter, hash, objectKeys, parseJson, readBody } from './security.mjs';
 import { advanceConversation, DEFAULT_REPLIES, isAvailable, needsAi } from './engine.mjs';
 import { composeReply, DEFAULT_MODEL } from './intent.mjs';
+import { runModerator } from './agent.mjs';
 import { parseProductCsv } from './csv.mjs';
 import { MAX_IMAGE_REQUEST_BYTES, parseImageDataUrl } from './images.mjs';
 import { parseMessengerEntries, sendMessengerReply, verifyMessengerChallenge, verifyMessengerSignature } from './messenger.mjs';
@@ -97,6 +98,14 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
     try { return await current.task; }
     finally { if (locks.get(conversationId) === current) locks.delete(conversationId); }
   }
+  /** AI providers: the admin's list (keys stored encrypted), else the older env Claude setting. */
+  async function aiProviders() {
+    const stored = await store.aiProvidersForUse();
+    if (stored.length) return stored;
+    return aiReady ? [{ provider: 'anthropic', apiKey: modelKey, model, client: aiClient ?? undefined }] : [];
+  }
+  const aiLog = reason => { if (!quietErrors) console.warn(`[ai] ${reason}`); };
+
   async function processTurn(tenantId, conversationId, messageId, text, reauthorize = async () => {}) {
     return serial(conversationId, async () => {
       await reauthorize();
@@ -106,10 +115,29 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
       conversationLimit(`${tenantId}:${conversationId}`);
       const initial = await store.conversation(tenantId, conversationId);
       const rules = await store.botRules(tenantId);
-      let intent = null;
-      // Claude is called only for free-text questions; commands, greetings and checkout stay local.
+      let intent = null, moderated = null, moderatorTried = false;
+      // AI moderator: talks with the customer and takes orders through checked tools (src/agent.mjs).
+      // Commands (/buy, /confirm ...), the step-by-step checkout and seller handoff stay rule-based.
+      const providers = await aiProviders();
+      const settings = await store.botSettings(tenantId);
+      if (providers.length && settings.ai_moderator && (initial.state?.stage || 'browse') === 'browse' && !String(text).trim().startsWith('/') &&
+          activeAi < 5 && (await store.subscription(tenantId)).ai_remaining > 0) {
+        moderatorTried = true;
+        try {
+          aiLimit(tenantId);
+          activeAi++;
+          try {
+            moderated = await runModerator({ text, state: initial.state, products: await store.listProducts(tenantId),
+              tenant: await store.tenant(tenantId), orders: await store.customerOrders(tenantId, conversationId),
+              replies: await store.botReplies(tenantId), rules, history: (await store.messages(tenantId, conversationId)).slice(-20),
+              instructions: settings.instructions, providers, log: aiLog });
+          } finally { activeAi--; }
+          if (moderated && !(await store.recordAiReply(tenantId))) moderated = null;
+        } catch { moderated = null; }
+      }
+      // Older single-answer AI for product questions, when the moderator is off.
       // Each plan has a monthly AI-reply quota; when it is used up, catalogue rules answer instead.
-      if (aiReady && needsAi(text, initial.state, rules) && activeAi < 5 && (await store.subscription(tenantId)).ai_remaining > 0) {
+      if (!moderatorTried && aiReady && needsAi(text, initial.state, rules, await store.listProducts(tenantId)) && activeAi < 5 && (await store.subscription(tenantId)).ai_remaining > 0) {
         try {
           aiLimit(tenantId);
           activeAi++;
@@ -128,13 +156,30 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
         if (again) return again;
         const { state } = await store.conversation(tenantId, conversationId);
         const catalogue = await store.listProducts(tenantId);
-        const result = advanceConversation({ text, state, products: catalogue,
-          tenant: await store.tenant(tenantId), orders: await store.customerOrders(tenantId, conversationId), intent,
-          replies: await store.botReplies(tenantId), rules: await store.botRules(tenantId) });
+        // The moderator's draft is used only if no other message changed the conversation meanwhile.
+        const useModerator = moderated && JSON.stringify(state) === JSON.stringify(initial.state);
+        let result = useModerator
+          ? { reply: moderated.reply, state: moderated.state, action: moderated.action }
+          : advanceConversation({ text, state, products: catalogue,
+            tenant: await store.tenant(tenantId), orders: await store.customerOrders(tenantId, conversationId), intent,
+            replies: await store.botReplies(tenantId), rules: await store.botRules(tenantId) });
+        // A summary approves only the very next message; any other turn in between clears it.
+        if (!useModerator && result.state) delete result.state.summary_hash;
         let orderId;
         if (result.action) {
           if (result.action.type !== 'create_order') throw new Error('Unsupported bot action');
-          orderId = (await store.createOrderRequest(tenantId, conversationId, result.action)).id;
+          try {
+            orderId = (await store.createOrderRequest(tenantId, conversationId, result.action)).id;
+          } catch (error) {
+            // The database re-checks price and stock; if they changed, nothing is ordered.
+            if (!useModerator || error?.status !== 409) throw error;
+            result = { reply: result.state.language === 'bn'
+              ? 'দুঃখিত, এইমাত্র দাম বা স্টক বদলেছে, তাই অর্ডারের অনুরোধ পাঠানো হয়নি। আবার পণ্যটি বলুন, আমি নতুন হিসাব দেখাব।'
+              : 'Sorry, the price or stock changed just now, so the order request was not sent. Tell me the product again and I will show the new total.',
+            state: result.state };
+          }
+        }
+        if (orderId) {
           const label = result.state.language === 'bn' ? 'অর্ডার রেফারেন্স' : 'Order reference';
           result.reply = `${result.reply || ''}\n${label}: ${orderId}`;
         }
@@ -281,10 +326,14 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
       // Prevent DNS rebinding; only the signed webhook route may use a public host via a proxy.
       const requestHost = String(req.headers.host || '').toLowerCase();
       if (!/^(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/.test(requestHost)) throw new AppError(403, 'Local API only');
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, {
-        status: 'ok', database: store.db.kind, ai_enabled: aiReady, ai_model: aiReady ? model : null,
+      if (req.method === 'GET' && url.pathname === '/health') {
+        const providers = await aiProviders();
+        return send(res, 200, {
+        status: 'ok', database: store.db.kind, ai_enabled: providers.length > 0, ai_model: providers[0]?.model || null,
+        ai_providers: providers.map(p => p.provider),
         messenger: messengerEnabled ? (liveMessenger ? 'live' : 'dry-run') : 'disabled',
-      });
+        });
+      }
       if (url.pathname === '/api/chat' && req.method === 'POST') {
         const c = await customer(req), body = await json(req, ['message_id', 'text']);
         if (typeof body.message_id !== 'string' || !/^[A-Za-z0-9_-]{8,80}$/.test(body.message_id)) throw new AppError(400, 'Invalid message_id');

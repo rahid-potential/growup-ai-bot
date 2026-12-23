@@ -35,7 +35,7 @@ Add the variables to the **production** environment (`vercel env add NAME produc
 | `DATABASE_POOL_MAX` | `2`. Each warm function instance keeps at most 2 connections. |
 | `DATA_KEY` | `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. **Back it up privately.** Without it the encrypted data can't be read. |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Create the admin on the first request. Password: 12+ characters. Remove `ADMIN_PASSWORD` afterwards. |
-| `AI_ENABLED`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Optional: Claude replies (`true`, your key, `claude-haiku-5-5`). |
+| `AI_ENABLED`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Optional, older way. Prefer adding Claude, ChatGPT or Gemini keys after deploy in Admin → AI providers (stored encrypted in the database). These env values are used only while no provider is saved there. |
 | `SMTP_USER`, `SMTP_PASS` | For **Forgot password**: the Gmail address that sends the 6-digit code, and a Google app password for it (needs 2-Step Verification; Google Account → Security → App passwords). Without them, password reset by email is off online. |
 | `MAIL_FROM` | Optional sender line, e.g. `GrowUp AI <yourname@gmail.com>`. |
 | `PAYMENT_BKASH_NUMBER`, `PAYMENT_NAGAD_NUMBER` | Optional, old setting: on first start they become bKash/Nagad payment methods. Manage methods in the admin **Payment methods** page instead. |

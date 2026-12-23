@@ -59,19 +59,27 @@ Sign in with the admin account from `data/portal-login.txt`.
 
 Every admin action is recorded in the core audit log. Automatic payment gateways (SSLCommerz, bKash PGW) need a registered merchant account and are future work.
 
-## Turning on the AI chatbot (Claude)
-Without a key the bot still works using catalogue rules. To let Claude write replies:
+## AI moderator (Claude, ChatGPT or Gemini)
+Without an AI key the bot still works on catalogue rules and commands. With a key, an AI moderator chats with customers in their own words (English, Bangla or Banglish), suggests products and takes the whole order in conversation.
 
-1. Get an API key at https://console.anthropic.com (API keys page).
-2. Edit `.env` yourself (never paste the key into chat or commit it):
-   ```dotenv
-   AI_ENABLED=true
-   ANTHROPIC_API_KEY=your_key
-   ANTHROPIC_MODEL=claude-haiku-5-5
-   ```
-3. Restart `npm run portal`. The AI settings page shows "Enabled" and the model name.
+**Adding keys (platform admin):** Admin console → **AI providers**. Each of Claude (Anthropic), ChatGPT (OpenAI) and Gemini (Google) has a card:
+- paste the API key (it is stored encrypted and never shown again, only "Saved ••••last4")
+- type the model name (Claude uses `claude-haiku-5-5` if left empty; ChatGPT and Gemini need the model name from the provider)
+- pick its order and tick **Use this provider**, then **Save** and **Check key**
 
-Claude only answers free-text product questions while a customer is browsing. Greetings, commands, delivery/COD questions and the whole checkout never reach it. It replies in the customer's language (English, Bangla or Banglish) and may only pick SKUs from this seller's catalogue. It is told never to write prices or numbers, and any answer containing a digit, currency word or link is discarded. Exact prices and availability are always appended from the database. Phone numbers, emails and address phrases are filtered out before anything is sent. If the API fails, refuses or is slow, the rule-based reply is used and a one-line reason is printed in the terminal.
+If the first provider fails, the next one is tried. If all fail, or the shop's monthly AI allowance is used up, the rule-based bot answers. The older `.env` setting (`AI_ENABLED=true`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`) still works while no provider is saved in the admin page.
+
+**Seller control:** Seller → **AI settings** turns the moderator on or off for that shop and holds optional notes for the AI (tone, delivery times, exchange policy). Prices never go in the notes.
+
+**How orders stay safe ("the AI talks, the code decides"):**
+- The AI can only act through tools our code checks against the database: search products, set the cart (real SKU, 1 to 20 items, in stock, database price), save customer details (validated), show the order summary, place the order, cancel, hand off to the seller.
+- The order summary is written by the code, with database prices, delivery and total. An order is placed only when the customer's very next message is a plain "yes" (yes / haa / ji / confirm / হ্যাঁ …), and nothing changed since the summary. The order still waits for the seller's approval.
+- Every AI reply is checked before it is sent: amounts not from the database, discount/free/refund promises, "order confirmed" claims, links and emails are blocked. Bargaining, complaints and changes to a sent order are handed to the seller.
+- Phone numbers and emails are replaced with placeholders such as `[PHONE_1]` before anything goes to the AI service; names and addresses are sent because the AI collects them. Customer messages and seller notes are treated as data, not instructions.
+
+Try it in **Channels → Test Messenger** or the Bot playground; no Facebook Page is needed.
+
+When the AI is off, the rule bot still answers "ami ekta product khujchilam" with "Which product are you looking for? We have: …" (the editable `ask_product` reply).
 
 ## Product status and delete
 Products → **Mark unavailable / Mark available** sets the Status column. An unavailable product is shown to customers as "Unavailable" and `/buy` answers that it is not available right now, even when it still has stock; a customer already in checkout cannot submit it. Claude also treats it as not available.
@@ -82,7 +90,7 @@ Products → **Delete** (asks for confirmation) removes a product and its pictur
 Menu → **Bot replies**.
 - **Keyword replies:** "when a customer's message contains one of these keywords, send this reply", for example keywords `return, ferot, ফেরত` → "You can return an item within 3 days." Keywords match whole words or phrases in English, Bangla or Banglish. They are checked before every other reply and never call the AI, and they do not run during checkout. When two keyword replies match, the newest one is used. Up to 50 per seller.
   Every shop starts with five example keyword replies (return/exchange, delivery time, discount/offer, shop location, contact), defined in `DEFAULT_RULES` in `src/engine.mjs`. Their keywords never appear in product questions. Sellers should check them, especially the delivery time, and edit or delete them; deleted examples do not come back.
-- **Standard replies:** rewrite the greeting, thank-you, delivery charge, payment/COD, `/human`, product unavailable and product not found replies in English and Bangla. Leave a box empty to use the default. `{shop}`, `{delivery_fee}` and `{product}` are filled in by the bot, so the delivery charge still comes from the database.
+- **Standard replies:** rewrite the greeting, thank-you, delivery charge, payment/COD, `/human`, product unavailable, product not found and "which product are you looking for?" (`ask_product`) replies in English and Bangla. Leave a box empty to use the default. `{shop}`, `{delivery_fee}` , `{product}` and `{products}` are filled in by the bot, so the delivery charge still comes from the database.
 
 Each seller's replies and keyword rules are separate from other sellers'.
 

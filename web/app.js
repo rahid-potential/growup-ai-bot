@@ -321,8 +321,8 @@ function forgotPassword(prefill = '') {
 
 // ---------- seller workspace ----------
 const sellerNav = ['Overview', 'Products', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Bot replies', 'Channels', 'AI settings', 'Subscription', 'Settings'];
-const adminNav = ['Overview', 'Sellers', 'Payments', 'Payment methods', 'Messenger', 'Settings'];
-const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉' };
+const adminNav = ['Overview', 'Sellers', 'Payments', 'Payment methods', 'Messenger', 'AI providers', 'Settings'];
+const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉', 'AI providers': '✧' };
 
 function shell(content) {
   const sub = subscription?.subscription;
@@ -446,15 +446,7 @@ function render() {
     return;
   }
   if (page === 'Channels') { channelsPage().catch(err => toast(err.message)); return; }
-  if (page === 'AI settings') {
-    const sub = subscription.subscription;
-    shell(heading('AI settings', 'The AI provider is configured on the server.') +
-      `<div class="card"><h2>AI replies</h2><p>${health.ai_enabled ? `Enabled · model ${e(health.ai_model)}` : 'Disabled: catalogue rules are answering.'}</p>
-      <p>This month: <strong>${sub.ai_used} of ${sub.ai_limit}</strong> AI replies used on the ${e(sub.effective_plan)} plan.</p><progress max="${sub.ai_limit}" value="${sub.ai_used}"></progress>
-      <p class="muted">Claude writes replies to free-text product questions from your catalogue. Prices and stock are always added from your database. When the monthly allowance is used up, the bot keeps answering with catalogue rules.</p>
-      <p class="muted">Server setup: set AI_ENABLED=true, ANTHROPIC_API_KEY and ANTHROPIC_MODEL (default claude-haiku-5-5) in .env, then restart.</p></div>`);
-    return;
-  }
+  if (page === 'AI settings') { aiSettingsPage().catch(err => toast(err.message)); return; }
   if (page === 'Bot replies') { botRepliesPage(); return; }
   if (page === 'Subscription') { subscriptionPage(); return; }
   shell(heading('Settings', 'Account and workspace details.') + `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p><p>Role: ${e(user.role)}</p><p class="muted">Sessions expire after eight hours.</p></div>` + accountCards());
@@ -749,6 +741,7 @@ async function adminRender() {
     if (page === 'Payments') { await adminPayments(); return; }
     if (page === 'Payment methods') { await adminPaymentMethods(); return; }
     if (page === 'Messenger') { await adminMessenger(); return; }
+    if (page === 'AI providers') { await adminAiProviders(); return; }
     const { accounts } = await api('/admin/accounts');
     shell(heading('Settings', 'Your admin account and all portal accounts.') +
       `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p></div>` + accountCards() +
@@ -819,6 +812,77 @@ async function adminPayments() {
     else if (!confirm('Approve this payment? The plan starts immediately.')) return;
     try { await api(`/admin/payments/${id}/${decision}`, { reason }); toast(decision === 'approve' ? 'Payment approved, plan activated' : 'Payment rejected'); adminPayments(); } catch (err) { toast(err.message); }
   }; });
+}
+
+// ---------- AI settings (seller): the AI moderator ----------
+async function aiSettingsPage() {
+  const ai = await api('/portal/ai');
+  const sub = subscription.subscription;
+  shell(heading('AI settings', 'Let the AI moderator chat with customers, suggest products and take orders.') +
+    `<div class="card"><div class="row"><h2>AI moderator</h2>${status(ai.ai_ready ? (ai.ai_moderator ? 'on' : 'off') : 'not_set_up')}</div>
+      <form id="aiform">
+        <label class="inline"><input type="checkbox" name="ai_moderator" ${ai.ai_moderator ? 'checked' : ''}> Let AI answer customers in their own words and take orders</label>
+        <label for="ai-notes">Notes for the AI (optional): tone and shop policies</label>
+        <textarea id="ai-notes" name="instructions" rows="4" maxlength="1000" placeholder="e.g. Talk politely in Banglish. Delivery inside Dhaka takes 1-2 days, outside 3-5 days. Exchange within 3 days if the size does not fit.">${e(ai.instructions)}</textarea>
+        <div class="row"><small class="muted">At most 1000 characters. Do not write prices here: prices always come from your product list.</small><button>Save</button></div>
+      </form>
+      ${ai.ai_ready ? `<p class="muted">AI service: ${e(ai.providers.join(' → ') || 'Claude (server setting)')}</p>`
+        : '<p class="notice warn">The platform admin has not set up an AI service yet. Until then, the rule-based bot answers.</p>'}
+      <p>This month: <strong>${sub.ai_used} of ${sub.ai_limit}</strong> AI replies used on the ${e(sub.effective_plan)} plan.</p><progress max="${sub.ai_limit}" value="${sub.ai_used}"></progress>
+      <p class="muted">When the allowance is used up or the AI service is unavailable, the rule-based bot answers instead. Commands like /catalog and /buy always work.</p></div>
+    <div class="card"><h2>How orders stay safe</h2><ul class="safety">
+      <li>Products, prices and stock come only from your product list. The AI cannot set or change a price.</li>
+      <li>Before an order, the customer sees a summary made by the system (product, quantity, price, delivery, total) and must reply "yes".</li>
+      <li>A reply that mentions an unknown price, a discount, a free item or a confirmed order is blocked before it is sent.</li>
+      <li>Bargaining, complaints and changes to a sent order are passed to you. Every order still waits for your approval in Orders.</li>
+      <li>Customers' phone numbers and emails are hidden from the AI service.</li></ul>
+      <p class="muted">Try it in Channels → Test Messenger, or in the Bot playground.</p></div>`);
+  $('#aiform').onsubmit = async ev => {
+    ev.preventDefault();
+    const f = new FormData(ev.target);
+    try { await api('/portal/ai', { ai_moderator: f.get('ai_moderator') === 'on', instructions: f.get('instructions') || '' }); toast('AI settings saved'); aiSettingsPage(); }
+    catch (err) { toast(err.message); }
+  };
+}
+
+// ---------- AI providers (admin) ----------
+async function adminAiProviders() {
+  const { providers } = await api('/admin/ai');
+  const card = p => `<form class="card aiprovider" data-provider="${e(p.provider)}">
+      <div class="row"><h2>${e(p.label)}</h2>${status(p.enabled ? 'on' : 'off')}</div>
+      <label class="inline"><input type="checkbox" name="enabled" ${p.enabled ? 'checked' : ''}> Use this provider</label>
+      <div class="formgrid">
+        <div><label for="key-${e(p.provider)}">API key</label><input id="key-${e(p.provider)}" name="api_key" type="password" autocomplete="off" placeholder="${p.has_key ? `Saved ${e(p.key_hint)} (leave empty to keep)` : 'Paste the API key'}"></div>
+        <div><label for="model-${e(p.provider)}">Model name</label><input id="model-${e(p.provider)}" name="model" value="${e(p.model)}" placeholder="${p.default_model ? `${e(p.default_model)} (default)` : 'Model name from the provider'}"></div>
+        <div><label for="pos-${e(p.provider)}">Order</label><select id="pos-${e(p.provider)}" name="position">${[1, 2, 3].map(n => `<option value="${n}" ${p.position === n ? 'selected' : ''}>${n}${n === 1 ? ' (tried first)' : ''}</option>`).join('')}</select></div>
+      </div>
+      <div class="row"><div class="row"><button>Save</button><button type="button" class="secondary" data-check="${e(p.provider)}" ${p.has_key ? '' : 'disabled'}>Check key</button></div>
+        <button type="button" class="danger" data-removekey="${e(p.provider)}" ${p.has_key ? '' : 'disabled'}>Remove key</button></div>
+      <p class="muted small checkresult" role="status"></p></form>`;
+  shell(heading('AI providers', 'Choose which AI services the bot uses. If the first one fails, the next one is tried; if all fail, the rule-based bot answers.') +
+    providers.map(card).join('') +
+    `<div class="card"><h2>What is sent to the AI service</h2><ul class="safety">
+      <li>The customer's messages in the chat, your product list (names, variants, prices) and your shop's answers.</li>
+      <li>Phone numbers and emails are replaced with placeholders first. Names and delivery addresses are sent, because the AI collects them for the order.</li>
+      <li>API keys are stored encrypted and never shown again. Usage is billed by the provider to the key's account.</li></ul></div>`);
+  $$('.aiprovider').forEach(form => {
+    const provider = form.dataset.provider, result = form.querySelector('.checkresult');
+    form.onsubmit = async ev => {
+      ev.preventDefault();
+      const f = new FormData(form);
+      const body = { provider, model: f.get('model').trim(), position: Number(f.get('position')), enabled: f.get('enabled') === 'on' };
+      if (f.get('api_key').trim()) body.api_key = f.get('api_key').trim();
+      try { await api('/admin/ai', body); toast('Saved'); adminAiProviders(); } catch (err) { result.textContent = err.message; }
+    };
+    form.querySelector('[data-check]').onclick = async () => {
+      result.textContent = 'Checking…';
+      try { result.textContent = (await api('/admin/ai/test', { provider })).message; } catch (err) { result.textContent = err.message; }
+    };
+    form.querySelector('[data-removekey]').onclick = async () => {
+      if (!confirm('Remove this API key? The provider is switched off.')) return;
+      try { await api('/admin/ai/' + provider, undefined, 'DELETE'); toast('Key removed'); adminAiProviders(); } catch (err) { toast(err.message); }
+    };
+  });
 }
 
 // ---------- Channels: the seller connects their own Facebook Page ----------

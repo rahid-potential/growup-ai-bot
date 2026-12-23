@@ -3,14 +3,15 @@ import { openDatabase } from './db.mjs';
 import { AppError, createVault, cleanText, hash, newToken, objectKeys, validProduct } from './security.mjs';
 import { DAY_MS, PAID_PLANS, PLAN_DAYS, PLANS, usageMonth } from './plans.mjs';
 import { DEFAULT_RULES } from './engine.mjs';
+import { MODEL_NAME, PROVIDERS } from './ai-providers.mjs';
 
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
   'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
   'portal_simulator', 'bot_replies', 'bot_rules', 'payment_methods', 'password_resets',
-  'messenger_pages', 'messenger_connects'];
+  'messenger_pages', 'messenger_connects', 'ai_providers', 'bot_settings'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '6';
+const SCHEMA_VERSION = '7';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -134,6 +135,16 @@ const SCHEMA_SQL = `
     page_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL UNIQUE REFERENCES tenants(id),
     page_name TEXT NOT NULL, token_enc TEXT NOT NULL, connected_at TEXT NOT NULL
   );
+  -- AI providers chosen by the admin; API keys are encrypted.
+  CREATE TABLE IF NOT EXISTS ai_providers (
+    provider TEXT PRIMARY KEY CHECK(provider IN ('anthropic','openai','gemini')), key_enc TEXT,
+    model TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 1, enabled BOOLEAN NOT NULL DEFAULT FALSE, updated_at TEXT NOT NULL
+  );
+  -- Per-shop bot settings: the AI moderator switch and the seller's notes for it.
+  CREATE TABLE IF NOT EXISTS bot_settings (
+    tenant_id TEXT PRIMARY KEY REFERENCES tenants(id), ai_moderator BOOLEAN NOT NULL DEFAULT TRUE,
+    instructions TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+  );
   -- A Facebook login in progress: state and browser nonce (hashed), then the Pages to choose from (encrypted).
   CREATE TABLE IF NOT EXISTS messenger_connects (
     tenant_id TEXT PRIMARY KEY REFERENCES tenants(id), state_hash TEXT NOT NULL UNIQUE, nonce_hash TEXT NOT NULL,
@@ -211,6 +222,7 @@ export async function createStore(database = {}, dataKey) {
   }
 
   const at = () => new Date().toISOString();
+  let aiCache = null;
   const product = row => {
     if (!row) return null;
     const { image_version, ...rest } = row;
@@ -585,6 +597,80 @@ export async function createStore(database = {}, dataKey) {
       const { sender_enc, ...rest } = row;
       return { ...rest, sender: vault.open(sender_enc, `payment:${row.tenant_id}:${row.id}`) };
     },
+    // ---- AI providers (admin) ----
+    /** For the admin page: never the key, only whether one is saved and its last 4 characters. */
+    async listAiProviders() {
+      const rows = new Map((await db.all('SELECT * FROM ai_providers')).map(r => [r.provider, r]));
+      return Object.keys(PROVIDERS).map((provider, i) => {
+        const r = rows.get(provider);
+        const key = r?.key_enc ? vault.open(r.key_enc, `ai-key:${provider}`) : '';
+        return { provider, label: PROVIDERS[provider].label, default_model: PROVIDERS[provider].defaultModel,
+          model: r?.model || '', position: r?.position ?? i + 1, enabled: Boolean(r?.enabled), has_key: Boolean(key),
+          key_hint: key ? `••••${key.slice(-4)}` : '', updated_at: r?.updated_at || null };
+      }).sort((a, b) => a.position - b.position);
+    },
+    async saveAiProvider(input) {
+      objectKeys(input, ['provider', 'api_key', 'model', 'position', 'enabled']);
+      const provider = String(input.provider || '');
+      if (!PROVIDERS[provider]) throw new AppError(400, 'Unknown AI provider');
+      const model = String(input.model ?? '').trim();
+      if (model && !MODEL_NAME.test(model)) throw new AppError(400, 'Model name can use letters, numbers, dots, dashes and colons only');
+      const position = Number(input.position ?? 1);
+      if (!Number.isSafeInteger(position) || position < 1 || position > 3) throw new AppError(400, 'Order must be 1, 2 or 3');
+      if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw new AppError(400, 'Invalid switch');
+      const key = input.api_key === undefined || input.api_key === '' ? null : String(input.api_key).trim();
+      if (key !== null && !/^[\x21-\x7e]{10,300}$/.test(key)) throw new AppError(400, 'That does not look like an API key');
+      const current = await db.one('SELECT * FROM ai_providers WHERE provider=?', [provider]);
+      const keyEnc = key !== null ? vault.seal(key, `ai-key:${provider}`) : current?.key_enc ?? null;
+      const enabled = input.enabled ?? Boolean(current?.enabled);
+      if (enabled && !keyEnc) throw new AppError(400, 'Add an API key before turning this provider on');
+      if (enabled && provider !== 'anthropic' && !model) throw new AppError(400, 'Enter the model name for this provider');
+      await db.run(`INSERT INTO ai_providers(provider,key_enc,model,position,enabled,updated_at) VALUES(?,?,?,?,?,?)
+        ON CONFLICT (provider) DO UPDATE SET key_enc=excluded.key_enc, model=excluded.model, position=excluded.position,
+        enabled=excluded.enabled, updated_at=excluded.updated_at`, [provider, keyEnc, model, position, enabled, at()]);
+      aiCache = null;
+      return (await api.listAiProviders()).find(p => p.provider === provider);
+    },
+    async deleteAiKey(provider) {
+      if (!PROVIDERS[provider]) throw new AppError(400, 'Unknown AI provider');
+      await db.run('UPDATE ai_providers SET key_enc=NULL, enabled=FALSE, updated_at=? WHERE provider=?', [at(), provider]);
+      aiCache = null;
+      return { status: 'removed' };
+    },
+    /** Server only: switched-on providers with their decrypted keys, in the admin's order (cached for 30 seconds). */
+    async aiProvidersForUse() {
+      if (aiCache && aiCache.until > Date.now()) return aiCache.list;
+      const list = (await db.all('SELECT * FROM ai_providers WHERE enabled=TRUE AND key_enc IS NOT NULL ORDER BY position, provider'))
+        .map(r => ({ provider: r.provider, apiKey: vault.open(r.key_enc, `ai-key:${r.provider}`), model: r.model || PROVIDERS[r.provider].defaultModel }));
+      aiCache = { list, until: Date.now() + 30000 };
+      return list;
+    },
+    /** One provider with its key, for the admin's "Check key" button. */
+    async aiProviderForCheck(provider) {
+      const r = await db.one('SELECT * FROM ai_providers WHERE provider=?', [provider]);
+      if (!r?.key_enc) throw new AppError(400, 'Save an API key first');
+      return { provider, apiKey: vault.open(r.key_enc, `ai-key:${provider}`), model: r.model || PROVIDERS[provider].defaultModel };
+    },
+
+    // ---- Per-shop bot settings ----
+    async botSettings(tenantId) {
+      const r = await db.one('SELECT ai_moderator,instructions FROM bot_settings WHERE tenant_id=?', [tenantId]);
+      return { ai_moderator: r ? Boolean(r.ai_moderator) : true, instructions: r?.instructions ?? '' };
+    },
+    async saveBotSettings(tenantId, input) {
+      objectKeys(input, ['ai_moderator', 'instructions']);
+      const current = await api.botSettings(tenantId);
+      if (input.ai_moderator !== undefined && typeof input.ai_moderator !== 'boolean') throw new AppError(400, 'Invalid switch');
+      const instructions = input.instructions === undefined ? current.instructions : String(input.instructions).trim();
+      if (instructions.length > 1000 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(instructions)) throw new AppError(400, 'Notes for the AI must be at most 1000 characters');
+      const aiModerator = input.ai_moderator ?? current.ai_moderator;
+      await db.run(`INSERT INTO bot_settings(tenant_id,ai_moderator,instructions,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT (tenant_id) DO UPDATE SET ai_moderator=excluded.ai_moderator, instructions=excluded.instructions, updated_at=excluded.updated_at`,
+      [tenantId, aiModerator, instructions, at()]);
+      await api.audit(tenantId, 'bot_settings_changed', tenantId);
+      return api.botSettings(tenantId);
+    },
+
     // ---- Facebook Pages connected by sellers ----
     /** The seller's connected Page (never the token). */
     messengerPage: tenantId => db.one('SELECT page_id,page_name,connected_at FROM messenger_pages WHERE tenant_id=?', [tenantId]),

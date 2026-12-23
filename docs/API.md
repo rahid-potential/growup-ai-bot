@@ -36,9 +36,9 @@ Tenant IDs are never accepted as authority in API payloads. A supplied unexpecte
 
 `message_id` is scoped to the conversation. Repeat the same ID and exact text to retrieve the original response. Reusing the same ID with different content returns 409. Keep the ID stable when retrying an uncertain request. A newly generated ID is a new customer message.
 
-Reply texts and keyword replies may use `{shop}` (shop name) and `{delivery_fee}` (delivery charge); the unavailable reply may also use `{product}`. A keyword matches whole words or phrases in a browsing customer's message, before any built-in reply and without calling the AI. Keyword replies never run during checkout.
+Reply texts and keyword replies may use `{shop}` (shop name) and `{delivery_fee}` (delivery charge); the unavailable reply may also use `{product}`, and the `ask_product` reply `{products}` (up to six available product names). A keyword matches whole words or phrases in a browsing customer's message, before any built-in reply and without calling the AI. Keyword replies never run during checkout.
 
-The response to `/api/chat` is `{reply, state, handoff, order_id?}`. `state` is a stage name, not customer details. When a human has control, subsequent bot replies are `null`; incoming customer messages are still recorded.
+When the platform has an AI provider and the seller has the AI moderator on, a browsing customer's free text is answered by the AI moderator, which works only through checked tools (see PORTAL_README.md, "AI moderator"); commands starting with `/` always go to the rule bot. The response to `/api/chat` is `{reply, state, handoff, order_id?}`. `state` is a stage name, not customer details. When a human has control, subsequent bot replies are `null`; incoming customer messages are still recorded.
 
 Errors have the form `{error:"..."}`. Codes: 400 invalid input, 401 credentials/signature, 403 browser origin/nonlocal host, 404 unavailable/scoped object, 409 conflicting action/replay/stock, 413 oversized body, 415 wrong media type, 429 limits, 503 Messenger not configured, 500 generic internal error. Error payloads do not contain stack traces, tokens or provider responses.
 

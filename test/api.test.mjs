@@ -14,10 +14,12 @@ const product = (changes = {}) => ({
   ...changes,
 });
 
-async function fixture(t, options = {}) {
+async function fixture(t, { moderator = false, ...options } = {}) {
   const app = await createApp({ dataKey: randomBytes(32).toString('base64'), rateLimit: 10000, ...options });
   const seller = await app.store.createTenant({ name: 'Demo Clothing', delivery_fee_minor: 6000 });
   const secondSeller = await app.store.createTenant({ name: 'Separate Demo Shop', delivery_fee_minor: 9000 });
+  // These tests cover the single-answer AI mode; the AI moderator has its own tests (test/agent.test.mjs).
+  if (!moderator) for (const s of [seller, secondSeller]) await app.store.saveBotSettings(s.tenant.id, { ai_moderator: false });
   await app.store.upsertProduct(seller.tenant.id, product());
   await app.store.upsertProduct(secondSeller.tenant.id, product({ name: 'Private Second Shop Product', price_minor: 1234500 }));
   await new Promise((resolve, reject) => { app.server.once('error', reject); app.server.listen(0, '127.0.0.1', resolve); });
