@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { randomBytes, randomInt } from 'node:crypto';
 import { resolve } from 'node:path';
 import { createStore } from './store.mjs';
 import { databaseConfig, messengerConfig } from './config.mjs';
@@ -153,9 +154,37 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
     });
   }
 
+  /**
+   * Test message: built exactly like a Facebook webhook body and sent through the same parser, inbox,
+   * bot and outbox. Only the signature check is skipped (the seller is already authenticated), and the
+   * reply is stored as 'test' so it is never sent to Facebook.
+   */
+  async function simulateMessenger(tenantId, body) {
+    const text = cleanText(body.text, 'message');
+    if (body.sender_id !== undefined && !/^9\d{14}$/.test(String(body.sender_id))) throw new AppError(400, 'Invalid test customer');
+    const senderId = body.sender_id ? String(body.sender_id) : `9${String(randomInt(0, 1e14)).padStart(14, '0')}`;
+    const pageId = (await store.messengerPage(tenantId))?.page_id || '100000000000001';
+    const mid = `m_test_${randomBytes(12).toString('hex')}`;
+    const raw = Buffer.from(JSON.stringify({ object: 'page', entry: [{ id: pageId, time: Date.now(), messaging: [{
+      sender: { id: senderId }, recipient: { id: pageId }, timestamp: Date.now(), message: { mid, text },
+    }] }] }));
+    const events = parseMessengerEntries(raw).map(event => ({ ...event, test: true }));
+    await store.enqueueMessenger(tenantId, events);
+    let item = null;
+    for (const end = Date.now() + 8000; Date.now() < end;) {
+      await drainMessenger();
+      item = (await store.listInbox(tenantId)).find(row => row.event.provider_event_id === mid);
+      if (item && item.status !== 'pending') break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const reply = item ? (await store.listOutbox(tenantId)).find(row => row.inbox_id === item.id) : null;
+    return { sender_id: senderId, page_id: pageId, inbox_status: item?.status ?? 'pending', reply: reply?.text ?? null, reply_status: reply?.status ?? null };
+  }
+
   // Single-process durable inbox/outbox for the course prototype. Production uses separate workers.
   async function drainMessenger() {
-    if (!messengerEnabled || draining || stopped) return;
+    // No messengerEnabled check: the inbox is filled only by a signed webhook or the seller's own test messages.
+    if (draining || stopped) return;
     draining = true;
     try {
       let budget = 50;
@@ -181,7 +210,8 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
         await store.transaction(async () => {
           if (response.reply) await store.addOutbox(tenantId, conversationId, item.id, {
             page_id: event.page_id, recipient_id: event.sender_id, text: response.reply, inbound_timestamp: event.timestamp,
-          }, liveMessenger ? 'pending' : 'preview');
+            ...(event.test ? { test: true } : {}),
+          }, event.test ? 'test' : liveMessenger ? 'pending' : 'preview'); // test replies are never sent to Facebook
           await store.finishInbox(item.id);
         });
       } catch {
@@ -330,6 +360,7 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
             return send(res, 201, await store.createConversation(owner.id, body.language ?? 'en'));
           }
         }
+        if (url.pathname === '/api/messenger/simulate' && req.method === 'POST') return send(res, 200, await simulateMessenger(owner.id, await json(req, ['text', 'sender_id'])));
         if (url.pathname === '/api/messenger/outbox' && req.method === 'GET') return send(res, 200, { outbox: await store.listOutbox(owner.id) });
         if (url.pathname === '/api/messenger/inbox' && req.method === 'GET') return send(res, 200, { inbox: await store.listInbox(owner.id) });
         const decision = /^\/api\/orders\/([a-f0-9-]{36})\/(confirm|reject)$/.exec(url.pathname);

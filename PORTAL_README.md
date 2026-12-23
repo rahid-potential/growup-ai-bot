@@ -45,6 +45,8 @@ How it is kept safe:
 - Graph calls use a fixed origin, a timeout, `appsecret_proof`, and error messages that never contain tokens.
 - The admin **Messenger** page lists every connected Page and can disconnect one.
 
+**Test Messenger (no Facebook needed):** on the Channels page, write as a customer. The message goes through the same Messenger pipeline (webhook format, inbox, bot, reply) and the reply shows in the chat and under Recent activity with a `test` label. Test replies are never sent to Facebook.
+
 Facebook requires its own approval before people outside the Meta app's roles can connect: until App Review (`pages_messaging`, `pages_manage_metadata`, `pages_show_list`) and Business Verification are done, only accounts added as app admins/developers/testers can connect. See `docs/MESSENGER.md`.
 
 ## Admin console

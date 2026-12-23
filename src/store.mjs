@@ -455,7 +455,7 @@ export async function createStore(database = {}, dataKey) {
     },
     async listOutbox(tenantId) {
       return (await db.all('SELECT * FROM outbox WHERE tenant_id=? ORDER BY seq DESC LIMIT 100', [tenantId]))
-        .map(row => ({ id: row.id, conversation_id: row.conversation_id, status: row.status, created_at: row.created_at,
+        .map(row => ({ id: row.id, conversation_id: row.conversation_id, inbox_id: row.inbox_id, status: row.status, created_at: row.created_at,
           ...vault.open(row.payload_enc, `outbox:${tenantId}:${row.id}`) }));
     },
     async nextOutbox(tenantId) {

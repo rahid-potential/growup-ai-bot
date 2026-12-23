@@ -829,3 +829,39 @@ test('sellers connect their own Pages: messages route by Page, replies use that 
   assert.equal((await app.store.listInbox(b.tenant.id)).length, 1);
   assert.equal(sent.length, 2);
 });
+
+test('test Messenger messages run the real pipeline without Facebook and are never sent', async (t) => {
+  const sent = [];
+  const messengerFetch = async () => { sent.push(1); return new Response('{}'); };
+  for (const messenger of [null, { appSecret: 'a'.repeat(32), verifyToken: 'v'.repeat(32), mode: 'live', graphVersion: 'v23.0' }]) {
+    const app = await createApp({ dataKey: randomBytes(32).toString('base64'), messenger, messengerFetch });
+    t.after(() => app.close());
+    await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+    const shop = await app.store.createTenant({ name: 'Test Shop' }), other = await app.store.createTenant({ name: 'Other' });
+    await app.store.upsertProduct(shop.tenant.id, product());
+    const simulate = (body, token = shop.token) => fetch(`${base}/api/messenger/simulate`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
+
+    assert.equal((await simulate({ text: 'hi' }, null)).status, 401);
+    assert.equal((await simulate({ text: '' })).status, 400);
+    assert.equal((await simulate({ text: 'x'.repeat(2001) })).status, 400);
+    assert.equal((await simulate({ text: 'hi', sender_id: '123' })).status, 400);
+    assert.equal((await simulate({ text: 'hi', extra: 1 })).status, 400);
+
+    const first = await (await simulate({ text: '/catalog' })).json();
+    assert.equal(first.inbox_status, 'done');
+    assert.equal(first.reply_status, 'test');
+    assert.match(first.reply, /650/);
+    assert.match(first.sender_id, /^9\d{14}$/);
+    // The same test customer continues the same conversation: /buy moves on to the name step.
+    const sku = product().sku;
+    const second = await (await simulate({ text: `/buy ${sku} 1`, sender_id: first.sender_id })).json();
+    assert.match(second.reply, /name/i);
+    assert.equal((await app.store.listInbox(shop.tenant.id)).length, 2);
+    assert.ok((await app.store.listInbox(shop.tenant.id)).every(i => i.event.test === true));
+    assert.equal((await app.store.listInbox(other.tenant.id)).length, 0);
+    await app.drain();
+  }
+  assert.equal(sent.length, 0, 'test replies never reach Facebook, even in live mode');
+});

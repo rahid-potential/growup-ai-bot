@@ -444,6 +444,11 @@ export async function createPortal(env = process.env, { database, mailer, graphF
       await unsubscribe(previous);
       return send(res, 200, { page: await store.messengerPage(a.tenant) });
     }
+    // Test message through the Messenger pipeline; works without a Page or the Facebook app settings.
+    if (path === '/portal/messenger/test' && method === 'POST') {
+      const [status, data] = await proxy('/api/messenger/simulate', 'POST', body, vault.open(a.credential, a.email));
+      return send(res, status, data);
+    }
     if (path === '/portal/messenger/cancel' && method === 'POST') {
       await db.run('DELETE FROM messenger_connects WHERE tenant_id=?', [a.tenant]);
       return send(res, 200, {});

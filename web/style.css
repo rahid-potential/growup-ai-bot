@@ -273,3 +273,5 @@ td.actions button:last-child { margin-right: 0 }
 .pill-connected, .pill-ready { background: var(--brand-soft); color: #08694f }
 .pill-test_mode { background: #fff4d6; color: #7a5600 }
 .pill-not_connected, .pill-not_set_up, .pill-disconnected { background: #eef0ef; color: #5f7369 }
+.pill-test { background: #e8eefc; color: #2b4a9b }
+#testchat { height: 300px }

@@ -828,6 +828,11 @@ const FACEBOOK_RESULTS = {
   expired: 'That Facebook login expired or was opened in another browser. Click Connect Facebook Page again.',
   nopages: 'No Page found. Choose at least one Page you manage when Facebook asks, then try again.',
 };
+// Test Messenger chat: one pretend customer, kept while the seller stays on the page.
+let messengerTest = { sender: null, chat: [] };
+const testChatHtml = () => messengerTest.chat.map(m => `<div class="bubble ${m.role === 'customer' ? 'customer' : ''}">${e(m.text)}</div>`).join('') ||
+  '<div class="empty">Write a message as a customer, e.g. "hi" or "/catalog".</div>';
+
 async function channelsPage() {
   const fbInfo = await api('/portal/messenger');
   if (facebookResult && FACEBOOK_RESULTS[facebookResult]) setTimeout(() => toast(FACEBOOK_RESULTS[facebookResult]), 50);
@@ -852,7 +857,7 @@ async function channelsPage() {
       <p class="muted small">You must be an admin of the Page. You can disconnect at any time.</p>`;
   } else {
     main = `<p class="notice warn">Facebook connection is not set up on this platform yet. The platform admin needs to add the Facebook app settings.</p>
-      <p class="muted">Meanwhile you can try the bot in the Bot playground.</p>`;
+      <p class="muted">Meanwhile, use <strong>Test Messenger</strong> below to see how the bot answers Messenger messages.</p>`;
   }
   shell(heading('Connected channels', 'Connect your Facebook Page so the bot can answer on Messenger.') +
     `<div class="card"><div class="row"><h2>Facebook Messenger</h2>${status(fbInfo.page ? (fbInfo.mode === 'live' ? 'connected' : 'test_mode') : 'not_connected')}</div>${main}</div>
@@ -861,7 +866,12 @@ async function channelsPage() {
       <li>GrowUp AI only gets permission to read and answer your Page's messages. You can remove it any time here, or in Facebook settings (Business integrations).</li>
       <li>The Page access key is stored encrypted on the server and is never shown in the browser.</li>
       <li>Every message from Facebook is checked with a signature, and each Page can belong to only one shop.</li></ul></div>
-    ${fbInfo.page ? '<div class="card"><h2>Recent activity</h2><button class="secondary" id="events">Show messages and replies</button><div id="eventslist"></div></div>' : ''}
+    <div class="card"><div class="row"><h2>Test Messenger (no Facebook needed)</h2>${status('test')}</div>
+      <p class="muted">Your message goes through the same Messenger pipeline as a real Facebook message (webhook format, inbox, bot, reply), but nothing is sent to Facebook.</p>
+      <div class="chat" id="testchat">${testChatHtml()}</div>
+      <form class="compose" id="testcompose"><input name="text" maxlength="2000" placeholder="Write as a customer…" aria-label="Test message" required><button id="testsend">Send</button></form>
+      <p><button class="secondary" id="testnew">New test customer</button></p></div>
+    <div class="card"><h2>Recent activity</h2><button class="secondary" id="events">Show messages and replies</button><div id="eventslist"></div></div>
     <div class="card"><small class="muted">WhatsApp and Instagram are future channels.</small></div>`);
   const start = async () => {
     try { const { url } = await api('/portal/messenger/start', {}); location.assign(url); } catch (err) { toast(err.message); }
@@ -878,11 +888,29 @@ async function channelsPage() {
     if (!confirm(`Disconnect ${fbInfo.page.page_name}? The bot will stop answering this Page's messages.`)) return;
     try { await api('/portal/messenger', undefined, 'DELETE'); toast('Facebook Page disconnected'); channelsPage(); } catch (err) { toast(err.message); }
   };
+  const testChat = () => { $('#testchat').innerHTML = testChatHtml(); $('#testchat').scrollTop = 99999; };
+  $('#testchat').scrollTop = 99999;
+  $('#testnew').onclick = () => { messengerTest = { sender: null, chat: [] }; testChat(); toast('New test customer'); };
+  $('#testcompose').onsubmit = async ev => {
+    ev.preventDefault();
+    const input = ev.target.elements.text, text = input.value.trim();
+    if (!text) return;
+    messengerTest.chat.push({ role: 'customer', text }); input.value = ''; testChat();
+    $('#testsend').disabled = true;
+    try {
+      const r = await api('/portal/messenger/test', { text, ...(messengerTest.sender ? { sender_id: messengerTest.sender } : {}) });
+      messengerTest.sender = r.sender_id;
+      messengerTest.chat.push({ role: 'bot', text: r.reply ?? (r.inbox_status === 'done'
+        ? '(No reply: the bot stays quiet here, e.g. after a handoff to the seller.)'
+        : `(No reply yet. Message status: ${r.inbox_status})`) });
+    } catch (err) { messengerTest.chat.push({ role: 'bot', text: `(Error: ${err.message})` }); }
+    testChat(); $('#testsend').disabled = false; input.focus();
+  };
   if ($('#events')) $('#events').onclick = async () => {
     try {
       const [{ inbox }, { outbox }] = await Promise.all([api('/api/messenger/inbox'), api('/api/messenger/outbox')]);
       $('#eventslist').innerHTML = `<p class="muted">Messages received: ${inbox.length} · Replies: ${outbox.length}</p>` +
-        (inbox.length ? table(['Customer wrote', 'Status'], inbox.slice(0, 10).map(i => `<tr><td>${e(i.event.text)}</td><td>${status(i.status)}</td></tr>`)) : '') +
+        (inbox.length ? table(['Customer wrote', 'Status'], inbox.slice(0, 10).map(i => `<tr><td>${e(i.event.text)}</td><td>${status(i.status)}${i.event.test ? ' ' + status('test') : ''}</td></tr>`)) : '') +
         (outbox.length ? table(['Bot reply', 'Status'], outbox.slice(0, 10).map(o => `<tr><td class="replytext">${e(o.text)}</td><td>${status(o.status)}</td></tr>`)) : '');
     } catch (err) { toast(err.message); }
   };

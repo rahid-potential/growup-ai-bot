@@ -40,6 +40,20 @@ One Meta app belongs to the platform. Each seller connects their own Page from *
 
 The older single-Page settings (`MESSENGER_PAGE_ID`, `MESSENGER_TENANT_ID`, `MESSENGER_PAGE_TOKEN`) still work alongside connected Pages.
 
+### Test without Facebook
+
+**Channels → Test Messenger** works before any Meta setup. The seller writes as a customer; the server builds a real Messenger webhook body and runs it through the same parser, inbox, deduplication, conversation link, bot and outbox (`POST /api/messenger/simulate`, seller-authenticated). Only the signature check is skipped. Replies are stored with status `test` and are never sent to Facebook, even with `MESSENGER_MODE=live`. "New test customer" starts a fresh chat.
+
+### Real test in Development mode (no App Review needed)
+
+People with a role on the Meta app (admin, developer, tester) can use it fully while it is in Development mode:
+
+1. Create the Meta app (steps below) and a Facebook Page of your own for testing.
+2. Set `MESSENGER_APP_ID`, `MESSENGER_APP_SECRET`, `MESSENGER_VERIFY_TOKEN`, `MESSENGER_GRAPH_VERSION` and `MESSENGER_MODE=live` in Vercel, then redeploy.
+3. Paste the webhook and redirect addresses from the admin **Messenger** page into the Meta dashboard.
+4. As a seller: **Channels → Connect Facebook Page**, choose the test Page.
+5. From a Facebook account with a role on the app, message the Page. The bot's reply arrives in Messenger, and the message appears under **Recent activity**.
+
 ### Platform setup (admin, once)
 
 1. At developers.facebook.com create an app (type **Business**). Add the **Messenger** and **Facebook Login** (or Facebook Login for Business) products.

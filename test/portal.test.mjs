@@ -254,3 +254,15 @@ test('Facebook connection: cancelled or failed logins, and a platform without th
   assert.equal((await plain.call('/portal/messenger', { cookie: seller2 })).json.facebook_ready, false);
   assert.equal((await plain.call('/portal/messenger/start', { cookie: seller2, body: {} })).status, 503);
 });
+
+test('sellers can send a test Messenger message without Facebook set up', async (t) => {
+  const f = await portalFixture(t);
+  const seller = (await f.call('/auth/register', { body: { name: 'Sim Shop', email: 'sim@shop.example', password: 'seller-password-1' } })).cookie;
+  assert.equal((await f.call('/portal/messenger/test', { body: { text: 'hi' } })).status, 401);
+  const r = await f.call('/portal/messenger/test', { cookie: seller, body: { text: 'hi' } });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.equal(r.json.reply_status, 'test');
+  assert.ok(r.json.reply.length > 0);
+  const again = await f.call('/portal/messenger/test', { cookie: seller, body: { text: '/catalog', sender_id: r.json.sender_id } });
+  assert.equal(again.json.sender_id, r.json.sender_id);
+});
