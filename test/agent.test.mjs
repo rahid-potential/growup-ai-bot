@@ -299,3 +299,23 @@ test('a summary approves only the very next message: a turn in between (even by 
   assert.equal(late.order_id, undefined, 'no order: the yes did not answer the summary directly');
   assert.deepEqual(await app.store.listOrders(shop.tenant.id), []);
 });
+
+test('Gemini: thought signatures go back with the tool call; thought text is not shown', async () => {
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    const parts = bodies.length === 1
+      ? [{ text: 'thinking...', thought: true }, { functionCall: { name: 'search_products', args: { query: 'kalo' } }, thoughtSignature: 'sig-abc' }]
+      : [{ text: 'Ji, ache.' }];
+    return new Response(JSON.stringify({ candidates: [{ content: { parts } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  const provider = { provider: 'gemini', apiKey: 'gm-test-gemini-key-456', model: 'gemini-test', fetchImpl };
+  const tools = [{ name: 'search_products', description: 'd', parameters: { type: 'object', properties: { query: { type: 'string' } } } }];
+  const first = await callModel(provider, { system: 'S', transcript: [{ role: 'user', text: 'kalo ache?' }], tools });
+  assert.equal(first.text, '');
+  assert.equal(first.toolCalls[0].signature, 'sig-abc');
+  await callModel(provider, { system: 'S', tools, transcript: [{ role: 'user', text: 'kalo ache?' },
+    { role: 'assistant', text: '', toolCalls: first.toolCalls },
+    { role: 'tool', results: [{ id: first.toolCalls[0].id, name: 'search_products', content: '{"matches":[]}' }] }] });
+  assert.equal(bodies[1].contents[1].parts[0].thoughtSignature, 'sig-abc');
+});

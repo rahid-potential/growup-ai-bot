@@ -137,7 +137,8 @@ async function callGemini({ apiKey, model, fetchImpl = globalThis.fetch }, { sys
     if (item.role === 'user') return { role: 'user', parts: [{ text: item.text }] };
     if (item.role === 'assistant') return { role: 'model', parts: [
       ...(item.text ? [{ text: item.text }] : []),
-      ...(item.toolCalls || []).map(c => ({ functionCall: { name: c.name, args: c.args } })),
+      // Newer Gemini models need each call's thoughtSignature sent back unchanged.
+      ...(item.toolCalls || []).map(c => ({ functionCall: { name: c.name, args: c.args }, ...(c.signature ? { thoughtSignature: c.signature } : {}) })),
     ] };
     return { role: 'user', parts: item.results.map(r => ({ functionResponse: { name: r.name, response: { result: JSON.parse(r.content) } } })) };
   });
@@ -151,8 +152,9 @@ async function callGemini({ apiKey, model, fetchImpl = globalThis.fetch }, { sys
   const parts = data?.candidates?.[0]?.content?.parts;
   if (!Array.isArray(parts)) throw new ProviderError('empty response');
   return {
-    text: parts.filter(p => typeof p.text === 'string').map(p => p.text).join('\n').trim(),
-    toolCalls: parts.filter(p => p.functionCall).map((p, i) => ({ id: p.functionCall.id || `call_${i}`, name: String(p.functionCall.name), args: p.functionCall.args ?? {} })),
+    text: parts.filter(p => typeof p.text === 'string' && !p.thought).map(p => p.text).join('\n').trim(),
+    toolCalls: parts.filter(p => p.functionCall).map((p, i) => ({ id: p.functionCall.id || `call_${i}`, name: String(p.functionCall.name), args: p.functionCall.args ?? {},
+      ...(typeof p.thoughtSignature === 'string' && p.thoughtSignature.length <= 100000 ? { signature: p.thoughtSignature } : {}) })),
   };
 }
 
