@@ -1,6 +1,7 @@
 /**
- * Subscription plans. Prices are in paisa (BDT × 100). ai_replies is the monthly
- * number of Claude-written replies; catalogue/rule replies are always unlimited.
+ * The plans a new database starts with. After that the admin edits plans on the Plans page
+ * (stored in the plans and plan_versions tables). Prices are in paisa (BDT × 100). ai_replies is
+ * the monthly number of AI replies; catalogue/rule replies are always unlimited.
  */
 export const PLANS = Object.freeze({
   free: Object.freeze({ id: 'free', name: 'Free', price_minor: 0, ai_replies: 100,
@@ -11,13 +12,11 @@ export const PLANS = Object.freeze({
     features: ['Everything in Basic', '6,000 AI replies / month', 'Priority support', 'Early access to new channels'] }),
 });
 
-export const PAID_PLANS = ['basic', 'pro'];
 export const PLAN_DAYS = 30;
 export const DAY_MS = 86400000;
-
-export function publicPlans() {
-  return Object.values(PLANS).map(plan => ({ ...plan, features: [...plan.features] }));
-}
+/** Bangladesh time is UTC+6 all year; a plan change "from 1 January" starts at midnight in Dhaka. */
+export const DHAKA_OFFSET_MS = 6 * 3600000;
+export const dhakaDate = (ms = Date.now()) => new Date(ms + DHAKA_OFFSET_MS).toISOString().slice(0, 10);
 
 /** The calendar month used for AI usage counters, e.g. "2026-12" (UTC). */
 export const usageMonth = (now = Date.now()) => new Date(now).toISOString().slice(0, 7);

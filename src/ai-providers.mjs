@@ -66,6 +66,9 @@ async function callAnthropic({ apiKey, model, client }, { system, transcript, to
     if (error instanceof Anthropic.NotFoundError) throw new ProviderError('model not found');
     if (error instanceof Anthropic.RateLimitError) throw new ProviderError('rate limited or out of credit');
     if (error instanceof Anthropic.APIConnectionTimeoutError) throw new ProviderError('timed out');
+    if (error instanceof Anthropic.BadRequestError) {
+      throw new ProviderError(`request failed (400)${error.error?.error?.message ? `: ${providerReason(JSON.stringify(error.error))}` : ''}`);
+    }
     throw new ProviderError('request failed');
   }
   if (!['end_turn', 'tool_use', 'stop_sequence'].includes(response?.stop_reason)) throw new ProviderError(`stopped: ${response?.stop_reason ?? 'unknown'}`);
@@ -74,6 +77,13 @@ async function callAnthropic({ apiKey, model, client }, { system, transcript, to
     text: blocks.filter(b => b.type === 'text').map(b => b.text).join('\n').trim(),
     toolCalls: blocks.filter(b => b.type === 'tool_use').map(b => ({ id: b.id, name: b.name, args: b.input ?? {} })),
   };
+}
+
+/** The provider's own reason for refusing a request, shortened, with anything key-like removed. */
+export function providerReason(raw) {
+  let message = '';
+  try { message = String(JSON.parse(raw)?.error?.message ?? ''); } catch { message = ''; }
+  return message.replace(/(AIza|sk-|sk-ant-)[\w-]{8,}/g, '[key]').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
 }
 
 async function postJson(fetchImpl, url, headers, body) {
@@ -89,7 +99,10 @@ async function postJson(fetchImpl, url, headers, body) {
     if (response.status === 401 || response.status === 403) throw new ProviderError('the API key was refused');
     if (response.status === 404) throw new ProviderError('model not found');
     if (response.status === 429) throw new ProviderError('rate limited or out of credit');
-    if (!response.ok) throw new ProviderError(`request failed (${response.status})`);
+    if (!response.ok) {
+      const reason = providerReason((await response.text().catch(() => '')).slice(0, 20000));
+      throw new ProviderError(`request failed (${response.status})${reason ? `: ${reason}` : ''}`);
+    }
     const raw = await response.text();
     if (raw.length > 1_000_000) throw new ProviderError('response too large');
     return JSON.parse(raw);
@@ -140,14 +153,16 @@ async function callGemini({ apiKey, model, fetchImpl = globalThis.fetch }, { sys
       // Newer Gemini models need each call's thoughtSignature sent back unchanged.
       ...(item.toolCalls || []).map(c => ({ functionCall: { name: c.name, args: c.args }, ...(c.signature ? { thoughtSignature: c.signature } : {}) })),
     ] };
-    return { role: 'user', parts: item.results.map(r => ({ functionResponse: { name: r.name, response: { result: JSON.parse(r.content) } } })) };
-  });
+    return { role: 'user', parts: item.results.map(r => ({ functionResponse: { ...(r.id && !/^call_\d+$/.test(r.id) ? { id: r.id } : {}),
+      name: r.name, response: { result: JSON.parse(r.content) } } })) };
+  }).filter(content => content.parts.length);
   const declarations = tools.map(t => ({ name: t.name, description: t.description,
     ...(Object.keys(t.parameters.properties || {}).length ? { parameters: geminiSchema(t.parameters) } : {}) }));
   const data = await postJson(fetchImpl, `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
     { 'x-goog-api-key': apiKey }, {
       systemInstruction: { parts: [{ text: system }] }, contents,
-      tools: [{ functionDeclarations: declarations }], generationConfig: { maxOutputTokens: MAX_TOKENS },
+      // Newer Gemini models think before answering, and thinking counts towards this limit.
+      tools: [{ functionDeclarations: declarations }], generationConfig: { maxOutputTokens: 4 * MAX_TOKENS },
     });
   const parts = data?.candidates?.[0]?.content?.parts;
   if (!Array.isArray(parts)) throw new ProviderError('empty response');

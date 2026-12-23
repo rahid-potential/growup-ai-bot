@@ -297,7 +297,7 @@ test('admin AI providers: keys are write-only and encrypted; sellers control the
   assert.equal(seen.at(-1).auth, 'Bearer sk-test-key-1234567890');
   await f.call('/admin/ai', { cookie: admin, body: { provider: 'openai', api_key: 'sk-bad-key-0000000000', model: 'gpt-test', position: 1, enabled: true } });
   const bad = await f.call('/admin/ai/test', { cookie: admin, body: { provider: 'openai' } });
-  assert.deepEqual([bad.json.ok, bad.json.message], [false, 'Not working: the API key was refused.']);
+  assert.deepEqual([bad.json.ok, bad.json.message], [false, 'Not working (first request): the API key was refused.']);
 
   // The seller sees the provider name (not the key) and can switch the moderator off and add notes.
   const mine = (await f.call('/portal/ai', { cookie: seller })).json;
@@ -310,4 +310,24 @@ test('admin AI providers: keys are write-only and encrypted; sellers control the
   const after = (await f.call('/admin/ai', { cookie: admin })).json.providers.find(p => p.provider === 'openai');
   assert.deepEqual([after.has_key, after.enabled], [false, false]);
   assert.equal((await f.call('/portal/ai', { cookie: seller })).json.ai_ready, false);
+});
+
+test('admin plans page: only the admin edits plans; sellers and visitors see the new plan', async (t) => {
+  const f = await portalFixture(t);
+  const admin = (await f.login(f.adminEmail, f.adminPassword)).cookie;
+  const seller = (await f.call('/auth/register', { body: { name: 'Plan Shop', email: 'plan@shop.example', password: 'seller-password-1' } })).cookie;
+  for (const [path, method, body] of [['/admin/plans', 'GET'], ['/admin/plans', 'POST', {}], ['/admin/plans/basic', 'POST', {}], ['/admin/plans/basic/settings', 'POST', {}]]) {
+    assert.equal((await f.call(path, { cookie: seller, method, body })).status, 404, `${method} ${path} is admin only`);
+  }
+  const list = await f.call('/admin/plans', { cookie: admin });
+  assert.deepEqual(list.json.plans.map(p => p.id), ['free', 'basic', 'pro']);
+  const created = await f.call('/admin/plans', { cookie: admin, body: { name: 'Starter', price_minor: 19900, days: 15, ai_replies: 500, features: ['500 AI replies'] } });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const changed = await f.call('/admin/plans/pro', { cookie: admin, body: { name: 'Pro', price_minor: 99900, days: 30, ai_replies: 6000, features: [] } });
+  assert.equal(changed.status, 200, JSON.stringify(changed.json));
+  const sub = await f.call('/portal/subscription', { cookie: seller });
+  assert.deepEqual(sub.json.plans.map(p => [p.id, p.price_minor]), [['free', 0], ['basic', 49900], ['pro', 99900], ['starter', 19900]]);
+  assert.equal((await f.call('/public/plans')).json.plans.length, 4);
+  assert.equal((await f.call('/admin/plans/starter/settings', { cookie: admin, body: { archived: true } })).status, 200);
+  assert.equal((await f.call('/public/plans')).json.plans.length, 3);
 });

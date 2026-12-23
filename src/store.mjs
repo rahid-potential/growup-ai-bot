@@ -1,17 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { openDatabase } from './db.mjs';
 import { AppError, createVault, cleanText, hash, newToken, objectKeys, validProduct } from './security.mjs';
-import { DAY_MS, PAID_PLANS, PLAN_DAYS, PLANS, usageMonth } from './plans.mjs';
+import { DAY_MS, DHAKA_OFFSET_MS, PLAN_DAYS, PLANS, dhakaDate, usageMonth } from './plans.mjs';
 import { DEFAULT_RULES } from './engine.mjs';
 import { MODEL_NAME, PROVIDERS } from './ai-providers.mjs';
 
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
   'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
   'portal_simulator', 'bot_replies', 'bot_rules', 'payment_methods', 'password_resets',
-  'messenger_pages', 'messenger_connects', 'ai_providers', 'bot_settings'];
+  'messenger_pages', 'messenger_connects', 'ai_providers', 'bot_settings', 'plans', 'plan_versions'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '7';
+const SCHEMA_VERSION = '8';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -76,13 +76,13 @@ const SCHEMA_SQL = `
   );
   CREATE TABLE IF NOT EXISTS subscriptions (
     tenant_id TEXT PRIMARY KEY REFERENCES tenants(id),
-    plan TEXT NOT NULL CHECK(plan IN ('free','basic','pro')), expires_at BIGINT,
+    plan TEXT NOT NULL, expires_at BIGINT,
     status TEXT NOT NULL CHECK(status IN ('active','suspended')), suspended_reason TEXT,
     ai_month TEXT NOT NULL, ai_used INTEGER NOT NULL CHECK(ai_used >= 0), updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS payments (
     id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
-    plan TEXT NOT NULL CHECK(plan IN ('basic','pro')), amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
+    plan TEXT NOT NULL, amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
     method TEXT NOT NULL, trx_id TEXT NOT NULL, sender_enc TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')), reason TEXT,
     created_at TEXT NOT NULL, decided_at TEXT, UNIQUE(method,trx_id)
@@ -150,6 +150,22 @@ const SCHEMA_SQL = `
     tenant_id TEXT PRIMARY KEY REFERENCES tenants(id), state_hash TEXT NOT NULL UNIQUE, nonce_hash TEXT NOT NULL,
     expires BIGINT NOT NULL, pages_enc TEXT
   );
+  -- v8: plans the admin manages. Each change is a new version with the date it starts from,
+  -- so past payments keep their price and a change can be scheduled ahead.
+  CREATE TABLE IF NOT EXISTS plans (
+    id TEXT PRIMARY KEY, position INTEGER NOT NULL DEFAULT 1, archived BOOLEAN NOT NULL DEFAULT FALSE,
+    featured BOOLEAN NOT NULL DEFAULT FALSE, created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS plan_versions (
+    id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(id), name TEXT NOT NULL,
+    price_minor INTEGER NOT NULL CHECK(price_minor >= 0), days INTEGER NOT NULL CHECK(days BETWEEN 1 AND 366),
+    ai_replies INTEGER NOT NULL CHECK(ai_replies >= 0), features TEXT NOT NULL, effective_from BIGINT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS plan_versions_plan ON plan_versions(plan_id,effective_from);
+  ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_plan_check;
+  ALTER TABLE payments DROP CONSTRAINT IF EXISTS payments_plan_check;
+  ALTER TABLE payments ADD COLUMN IF NOT EXISTS days INTEGER;
   CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
   CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
   CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(tenant_id,created_at);
@@ -196,6 +212,15 @@ export async function createStore(database = {}, dataKey) {
         await db.lock('growup-schema');
         await db.exec(SCHEMA_SQL);
         await db.exec(LOCKDOWN_SQL);
+        // v8: a database without plans gets the starting Free, Basic and Pro plans once.
+        if (!await db.one('SELECT 1 AS x FROM plans LIMIT 1')) {
+          const created = new Date().toISOString();
+          for (const [i, plan] of Object.values(PLANS).entries()) {
+            await db.run('INSERT INTO plans(id,position,archived,featured,created_at) VALUES(?,?,FALSE,?,?)', [plan.id, i + 1, plan.id === 'basic', created]);
+            await db.run(`INSERT INTO plan_versions(id,plan_id,name,price_minor,days,ai_replies,features,effective_from,created_at)
+              VALUES(?,?,?,?,?,?,?,0,?)`, [randomUUID(), plan.id, plan.name, plan.price_minor, PLAN_DAYS, plan.ai_replies, JSON.stringify(plan.features), created]);
+          }
+        }
         // v4: shops created before starter keyword replies existed get them once.
         if (await schemaVersion() === '3') {
           for (const { id } of await db.all('SELECT id FROM tenants t WHERE NOT EXISTS (SELECT 1 FROM bot_rules r WHERE r.tenant_id=t.id)')) {
@@ -223,6 +248,62 @@ export async function createStore(database = {}, dataKey) {
 
   const at = () => new Date().toISOString();
   let aiCache = null;
+  // Plans and all their versions, cached for 30 seconds; which version applies is worked out at each call.
+  let planCache = null;
+  const loadPlans = async ({ fresh = false } = {}) => {
+    if (!fresh && planCache && planCache.until > Date.now()) return planCache.plans;
+    const rows = await db.all('SELECT id,position,archived,featured,created_at FROM plans ORDER BY position, created_at, id');
+    const versions = await db.all(`SELECT id,plan_id,name,price_minor,days,ai_replies,features,effective_from,created_at
+      FROM plan_versions ORDER BY effective_from, created_at`);
+    const plans = rows.map(p => ({ id: p.id, position: p.position, archived: Boolean(p.archived), featured: Boolean(p.featured),
+      versions: versions.filter(v => v.plan_id === p.id).map(v => ({ id: v.id, name: v.name, price_minor: v.price_minor, days: v.days,
+        ai_replies: v.ai_replies, features: JSON.parse(v.features), effective_from: Number(v.effective_from), created_at: v.created_at })) }));
+    planCache = { plans, until: Date.now() + 30000 };
+    return plans;
+  };
+  const versionAt = (plan, now = Date.now()) => plan?.versions.filter(v => v.effective_from <= now).at(-1) ?? null;
+  const versionView = v => v && ({ id: v.id, name: v.name, price_minor: v.price_minor, days: v.days, ai_replies: v.ai_replies,
+    features: [...v.features], effective_from: v.effective_from });
+  /** What a seller or visitor sees: the version in force now, and the next scheduled change if any. */
+  const planView = (plan, now = Date.now()) => {
+    const current = versionAt(plan, now);
+    if (!current) return null;
+    const next = plan.versions.find(v => v.effective_from > now);
+    const { id: version_id, ...shown } = versionView(current);
+    return { id: plan.id, version_id, ...shown, featured: plan.featured, next_change: next ? versionView(next) : null };
+  };
+  /** "YYYY-MM-DD" (midnight in Dhaka) or empty for now. Today means now; past days and more than a year ahead are refused. */
+  const startTime = value => {
+    const now = Date.now();
+    if (value === undefined || value === null || value === '') return now;
+    const day = String(value);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(Date.parse(day + 'T00:00:00Z')) || new Date(day + 'T00:00:00Z').toISOString().slice(0, 10) !== day) {
+      throw new AppError(400, 'Invalid start date');
+    }
+    if (day < dhakaDate(now)) throw new AppError(400, 'The start date cannot be in the past');
+    const at0 = Date.parse(day + 'T00:00:00Z') - DHAKA_OFFSET_MS;
+    if (at0 > now + 366 * DAY_MS) throw new AppError(400, 'The start date must be within a year');
+    return Math.max(at0, now);
+  };
+  const planFields = (input, free) => {
+    const name = cleanText(String(input.name ?? ''), 'plan name', 2, 40);
+    const price = input.price_minor;
+    if (free) {
+      if (price !== undefined && price !== 0) throw new AppError(400, 'The Free plan must stay free');
+    } else if (!Number.isSafeInteger(price) || price < 100 || price > 100000000) throw new AppError(400, 'Price must be between ৳1 and ৳1,000,000');
+    const days = free ? PLAN_DAYS : input.days;
+    if (!Number.isSafeInteger(days) || days < 1 || days > 366) throw new AppError(400, 'Days must be 1–366');
+    if (!Number.isSafeInteger(input.ai_replies) || input.ai_replies < 0 || input.ai_replies > 1000000) throw new AppError(400, 'AI replies must be 0–1,000,000');
+    if (!Array.isArray(input.features) || input.features.length > 8) throw new AppError(400, 'Add at most 8 features');
+    const features = input.features.map(f => cleanText(String(f ?? ''), 'feature', 1, 80));
+    return { name, price_minor: free ? 0 : price, days, ai_replies: input.ai_replies, features };
+  };
+  const insertVersion = async (planId, fields, effectiveFrom) => {
+    const id = randomUUID();
+    await db.run(`INSERT INTO plan_versions(id,plan_id,name,price_minor,days,ai_replies,features,effective_from,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`, [id, planId, fields.name, fields.price_minor, fields.days, fields.ai_replies, JSON.stringify(fields.features), effectiveFrom, at()]);
+    return id;
+  };
   const product = row => {
     if (!row) return null;
     const { image_version, ...rest } = row;
@@ -482,11 +563,14 @@ export async function createStore(database = {}, dataKey) {
       await db.run(`INSERT INTO subscriptions(tenant_id,plan,expires_at,status,suspended_reason,ai_month,ai_used,updated_at)
         VALUES(?,'free',NULL,'active',NULL,?,0,?) ON CONFLICT (tenant_id) DO NOTHING`, [tenantId, usageMonth(), at()]);
       const row = await db.one('SELECT * FROM subscriptions WHERE tenant_id=?', [tenantId]);
-      const paidActive = row.plan !== 'free' && row.expires_at > Date.now();
+      const plans = await loadPlans();
+      const paidVersion = row.plan !== 'free' && Number(row.expires_at) > Date.now() ? versionAt(plans.find(p => p.id === row.plan)) : null;
+      const paidActive = Boolean(paidVersion);
       const effective = paidActive ? row.plan : 'free';
+      const version = paidVersion ?? versionAt(plans.find(p => p.id === 'free'));
       const used = row.ai_month === usageMonth() ? row.ai_used : 0;
-      const limit = PLANS[effective].ai_replies;
-      return { plan: row.plan, effective_plan: effective, expires_at: paidActive ? row.expires_at : null,
+      const limit = version?.ai_replies ?? 0;
+      return { plan: row.plan, effective_plan: effective, plan_name: version?.name ?? 'Free', expires_at: paidActive ? row.expires_at : null,
         expired: row.plan !== 'free' && !paidActive, status: row.status, suspended_reason: row.suspended_reason,
         ai_month: usageMonth(), ai_used: used, ai_limit: limit, ai_remaining: Math.max(0, limit - used) };
     },
@@ -506,7 +590,15 @@ export async function createStore(database = {}, dataKey) {
     async requestPayment(tenantId, input) {
       if (!input || typeof input !== 'object') throw new AppError(400, 'Invalid payment request');
       const plan = String(input.plan ?? '');
-      if (!PAID_PLANS.includes(plan)) throw new AppError(400, 'Choose the Basic or Pro plan');
+      const chosenPlan = (await loadPlans({ fresh: true })).find(p => p.id === plan && !p.archived && p.id !== 'free');
+      const now = Date.now();
+      if (!chosenPlan || !versionAt(chosenPlan, now)) throw new AppError(400, 'Choose a paid plan');
+      // The seller pays the price they were shown. Right after a price change the price that was in
+      // force during the last 24 hours is still accepted, so a payment sent just before the change counts.
+      const recent = chosenPlan.versions.filter((v, i, all) => v.effective_from <= now && (all[i + 1]?.effective_from ?? Infinity) > now - DAY_MS);
+      const shown = input.amount_minor === undefined ? versionAt(chosenPlan, now).price_minor : input.amount_minor;
+      const priced = [...recent].reverse().find(v => v.price_minor === shown);
+      if (!priced) throw new AppError(409, 'The price of this plan has changed. Please check the new price.');
       const chosen = typeof input.method_id === 'string' ? await api.paymentMethod(input.method_id) : null;
       if (!chosen || !chosen.active) throw new AppError(400, 'Choose a payment method');
       const method = chosen.name, bank = chosen.kind === 'bank';
@@ -534,9 +626,9 @@ export async function createStore(database = {}, dataKey) {
             throw new AppError(409, 'This transaction ID has already been submitted');
           }
           const id = randomUUID();
-          await db.run(`INSERT INTO payments(id,tenant_id,plan,amount_minor,method,method_id,trx_id,sender_enc,status,reason,created_at,decided_at)
-            VALUES(?,?,?,?,?,?,?,?,'pending',NULL,?,NULL)`,
-          [id, tenantId, plan, PLANS[plan].price_minor, method, chosen.id, trxId, vault.seal(sender, `payment:${tenantId}:${id}`), at()]);
+          await db.run(`INSERT INTO payments(id,tenant_id,plan,amount_minor,days,method,method_id,trx_id,sender_enc,status,reason,created_at,decided_at)
+            VALUES(?,?,?,?,?,?,?,?,?,'pending',NULL,?,NULL)`,
+          [id, tenantId, plan, priced.price_minor, priced.days, method, chosen.id, trxId, vault.seal(sender, `payment:${tenantId}:${id}`), at()]);
           await api.audit(tenantId, 'payment_submitted', id);
           return api.payment(id);
         });
@@ -597,6 +689,78 @@ export async function createStore(database = {}, dataKey) {
       const { sender_enc, ...rest } = row;
       return { ...rest, sender: vault.open(sender_enc, `payment:${row.tenant_id}:${row.id}`) };
     },
+    // ---- Plans (admin edits; sellers and visitors see the plans in force now) ----
+    async publicPlans() {
+      return (await loadPlans()).filter(p => !p.archived).map(p => planView(p)).filter(Boolean);
+    },
+    async listPlansAdmin() {
+      const plans = await loadPlans({ fresh: true }), now = Date.now();
+      const counts = Object.fromEntries((await db.all(`SELECT plan, COUNT(*) AS n FROM subscriptions
+        WHERE plan<>'free' AND expires_at > ? GROUP BY plan`, [now])).map(r => [r.plan, Number(r.n)]));
+      return plans.map(p => ({ id: p.id, position: p.position, archived: p.archived, featured: p.featured,
+        current: versionView(versionAt(p, now)), scheduled: p.versions.filter(v => v.effective_from > now).map(versionView),
+        active_subscribers: p.id === 'free' ? null : counts[p.id] ?? 0 }));
+    },
+    /** A change to a plan (name, price, days, AI replies, features) from a start date: today or later. */
+    async changePlan(planId, input) {
+      objectKeys(input, ['name', 'price_minor', 'days', 'ai_replies', 'features', 'starts_on']);
+      const fields = planFields(input, planId === 'free');
+      const from = startTime(input.starts_on);
+      return db.transaction(async () => {
+        await db.lock('plans');
+        if (!await db.one('SELECT 1 AS x FROM plans WHERE id=?', [planId])) throw new AppError(404, 'Plan not found');
+        // A new change for the same start day replaces the one scheduled before.
+        if (from > Date.now()) await db.run('DELETE FROM plan_versions WHERE plan_id=? AND effective_from=?', [planId, from]);
+        await insertVersion(planId, fields, from);
+        planCache = null;
+        return (await api.listPlansAdmin()).find(p => p.id === planId);
+      });
+    },
+    async createPlan(input) {
+      objectKeys(input, ['name', 'price_minor', 'days', 'ai_replies', 'features', 'starts_on']);
+      const fields = planFields(input, false);
+      const from = startTime(input.starts_on);
+      const base = fields.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 20);
+      return db.transaction(async () => {
+        await db.lock('plans');
+        const existing = await db.all('SELECT id, position FROM plans');
+        if (existing.length >= 12) throw new AppError(400, 'At most 12 plans');
+        const ids = new Set(existing.map(p => p.id));
+        const stem = /^[a-z]/.test(base) && base.length >= 2 ? base : 'plan';
+        let id = stem;
+        for (let n = 2; ids.has(id) || id === 'free'; n++) id = `${stem}-${n}`;
+        await db.run('INSERT INTO plans(id,position,archived,featured,created_at) VALUES(?,?,FALSE,FALSE,?)',
+          [id, Math.max(0, ...existing.map(p => p.position)) + 1, at()]);
+        await insertVersion(id, fields, from);
+        planCache = null;
+        return (await api.listPlansAdmin()).find(p => p.id === id);
+      });
+    },
+    /** Show/hide a plan for new purchases, mark it "Most popular", or change its place in the list. */
+    async updatePlanSettings(planId, input) {
+      objectKeys(input, ['archived', 'featured', 'position']);
+      for (const key of ['archived', 'featured']) if (input[key] !== undefined && typeof input[key] !== 'boolean') throw new AppError(400, 'Invalid switch');
+      if (input.position !== undefined && (!Number.isSafeInteger(input.position) || input.position < 1 || input.position > 99)) throw new AppError(400, 'Position must be 1–99');
+      if (planId === 'free' && input.archived) throw new AppError(400, 'The Free plan cannot be hidden');
+      return db.transaction(async () => {
+        await db.lock('plans');
+        const row = await db.one('SELECT * FROM plans WHERE id=?', [planId]);
+        if (!row) throw new AppError(404, 'Plan not found');
+        if (input.featured) await db.run('UPDATE plans SET featured=FALSE WHERE id<>?', [planId]);
+        await db.run('UPDATE plans SET archived=?, featured=?, position=? WHERE id=?',
+          [input.archived ?? row.archived, input.featured ?? row.featured, input.position ?? row.position, planId]);
+        planCache = null;
+        return (await api.listPlansAdmin()).find(p => p.id === planId);
+      });
+    },
+    /** Cancels a change that has not started yet. */
+    async cancelPlanChange(planId, versionId) {
+      const removed = await db.run('DELETE FROM plan_versions WHERE id=? AND plan_id=? AND effective_from > ?', [versionId, planId, Date.now()]);
+      if (!removed) throw new AppError(404, 'No scheduled change to cancel');
+      planCache = null;
+      return { cancelled: versionId };
+    },
+
     // ---- AI providers (admin) ----
     /** For the admin page: never the key, only whether one is saved and its last 4 characters. */
     async listAiProviders() {
@@ -735,7 +899,7 @@ export async function createStore(database = {}, dataKey) {
           const sub = await api.subscription(current.tenant_id);
           const start = sub.effective_plan === current.plan && sub.expires_at ? sub.expires_at : Date.now();
           await db.run('UPDATE subscriptions SET plan=?, expires_at=?, updated_at=? WHERE tenant_id=?',
-            [current.plan, start + PLAN_DAYS * DAY_MS, at(), current.tenant_id]);
+            [current.plan, start + (current.days || PLAN_DAYS) * DAY_MS, at(), current.tenant_id]);
         }
         await db.run('UPDATE payments SET status=?, reason=?, decided_at=? WHERE id=?',
           [decision === 'approve' ? 'approved' : 'rejected', note, at(), id]);
@@ -745,7 +909,7 @@ export async function createStore(database = {}, dataKey) {
     },
     /** Admin: set a plan for a number of days (free ignores days). */
     async setPlan(tenantId, plan, days = PLAN_DAYS) {
-      if (!PLANS[plan]) throw new AppError(400, 'Invalid plan');
+      if (!versionAt((await loadPlans({ fresh: true })).find(p => p.id === plan))) throw new AppError(400, 'Invalid plan');
       if (plan !== 'free' && (!Number.isSafeInteger(days) || days < 1 || days > 366)) throw new AppError(400, 'Days must be 1–366');
       await api.subscription(tenantId);
       await db.run('UPDATE subscriptions SET plan=?, expires_at=?, updated_at=? WHERE tenant_id=?',

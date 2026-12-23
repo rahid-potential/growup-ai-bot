@@ -319,3 +319,22 @@ test('Gemini: thought signatures go back with the tool call; thought text is not
     { role: 'tool', results: [{ id: first.toolCalls[0].id, name: 'search_products', content: '{"matches":[]}' }] }] });
   assert.equal(bodies[1].contents[1].parts[0].thoughtSignature, 'sig-abc');
 });
+
+test('a refused request shows the provider reason (without keys); Gemini gets call ids back and no empty parts', async () => {
+  const { providerReason } = await import('../src/ai-providers.mjs');
+  assert.equal(providerReason('{"error":{"code":400,"message":"Invalid  key AIzaSyAbc123456789xyz in\\nrequest","status":"INVALID_ARGUMENT"}}'), 'Invalid key [key] in request');
+  assert.equal(providerReason('not json'), '');
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ error: { code: 400, message: 'Please ensure that function response turn comes immediately after a function call turn.' } }), { status: 400 });
+  };
+  const provider = { provider: 'gemini', apiKey: 'gm-test-gemini-key-456', model: 'gemini-test', fetchImpl };
+  const tools = [{ name: 'search_products', description: 'd', parameters: { type: 'object', properties: { query: { type: 'string' } } } }];
+  await assert.rejects(() => callModel(provider, { system: 'S', tools, transcript: [{ role: 'user', text: 'hi' },
+    { role: 'assistant', text: '', toolCalls: [{ id: 'fc-77', name: 'search_products', args: {} }] },
+    { role: 'tool', results: [{ id: 'fc-77', name: 'search_products', content: '{}' }] }] }),
+  { message: 'request failed (400): Please ensure that function response turn comes immediately after a function call turn.' });
+  assert.equal(bodies[0].contents[2].parts[0].functionResponse.id, 'fc-77');
+  assert.ok(bodies[0].contents.every(c => c.parts.length > 0));
+});

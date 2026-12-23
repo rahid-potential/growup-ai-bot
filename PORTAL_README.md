@@ -20,15 +20,24 @@ Products → **Edit** → **Product picture**: upload one JPG, PNG or WebP image
 Customers never see stock counts. Replies show the price, plus "Out of stock" when an item has none, or "Unavailable" when the seller switched it off. If a customer asks for more than is available, the bot asks for a smaller quantity without revealing the number. Sellers still see exact stock in the portal.
 
 ## Plans and payments
+A new database starts with these plans:
+
 | Plan | Price | AI replies / month |
 |---|---|---|
 | Free | ৳0 | 100 |
 | Basic | ৳499 / 30 days | 1,500 |
 | Pro | ৳1,499 / 30 days | 6,000 |
 
-Catalogue (rule-based) replies are unlimited on every plan. Plans are defined in `src/plans.mjs`.
+Catalogue (rule-based) replies are unlimited on every plan.
 
-**Seller upgrade flow (manual payment):** Subscription page → choose a plan → choose a payment method (bKash, Nagad, Rocket, a bank, …) → the method's details and the admin's note appear → send the amount → enter the number or account paid from and the transaction ID / bank reference → status "pending" until the admin verifies it. Renewing the current plan adds 30 days to its end date. When a paid plan expires the shop falls back to Free; the bot keeps working. When the monthly AI allowance is used up, customers get catalogue replies and the dashboard suggests upgrading.
+**Changing plans (platform admin):** Admin console → **Plans**.
+- **Change** a plan: name, price, days per payment, AI replies per month and features, with a **Starts on** date. Today means right away; a later date starts at midnight Bangladesh time. A scheduled change can be cancelled until it starts, and sellers see it coming on their Subscription page ("From 1 Jan 2027: ৳599/month").
+- **Add a new plan** with its own price and length (for example ৳2,999 for 90 days).
+- **Settings**: its place in the list, the "Most popular" badge, and whether it is for sale. A plan that is not for sale cannot be bought, but sellers already on it keep it until it ends.
+- The price and days apply to payments made from the start date; time already paid for is not changed. The AI reply limit and features apply to everyone on the plan from the start date. The Free plan always costs nothing.
+- A payment sent just before a price change still counts: for 24 hours the old price is also accepted. Each payment keeps its own price and number of days.
+
+**Seller upgrade flow (manual payment):** Subscription page → choose a plan → choose a payment method (bKash, Nagad, Rocket, a bank, …) → the method's details and the admin's note appear → send the amount → enter the number or account paid from and the transaction ID / bank reference → status "pending" until the admin verifies it. Renewing the current plan adds the plan's days to its end date. When a paid plan expires the shop falls back to Free; the bot keeps working. When the monthly AI allowance is used up, customers get catalogue replies and the dashboard suggests upgrading.
 
 The payment methods sellers see are managed by the admin (below). The older `PAYMENT_BKASH_NUMBER` / `PAYMENT_NAGAD_NUMBER` settings, if set, become bKash/Nagad methods once on first start.
 

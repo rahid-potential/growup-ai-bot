@@ -2,7 +2,7 @@
    No inline styles or handlers (the CSP forbids them); every dynamic value goes through e(). */
 const root = document.querySelector('#app');
 let user = null, page = 'Overview', products = [], orders = [], conversations = [], sim = null, chat = [], health = {};
-let subscription = null, plansCache = null, pendingPlan = null, adminTab = 'pending', adminSelected = null;
+let subscription = null, plansCache = null, pendingPlan = null, adminTab = 'pending', adminSelected = null, adminPlanOptions = [];
 // Result of a Facebook login (?facebook=...), read once when the page loads.
 let facebookResult = new URLSearchParams(location.search).get('facebook');
 
@@ -89,7 +89,7 @@ const T = {
     howTitle: 'Live in three steps',
     steps: [['Create your free account', 'Takes under a minute. No card needed.'], ['Add your products', 'Type them in or import a CSV file.'], ['Connect & test', 'Try the bot in the playground, then connect your Messenger page.']],
     pricingTitle: 'Simple monthly pricing', pricingText: 'Catalogue replies are always unlimited. Plans differ in AI-written replies. Pay with bKash or Nagad.',
-    perMonth: '/month', free: 'Free', choose: 'Choose', getStarted: 'Get started',
+    perMonth: '/month', days: 'days', from: 'From', aiReplies: 'AI replies / month', popular: 'Most popular', free: 'Free', choose: 'Choose', getStarted: 'Get started',
     faqTitle: 'Questions sellers ask',
     faqs: [
       ['Do I need technical skills?', 'No. If you can use Facebook, you can set up GrowUp AI. Add products, then test the bot in the playground.'],
@@ -119,7 +119,7 @@ const T = {
     howTitle: 'তিন ধাপে চালু করুন',
     steps: [['ফ্রি অ্যাকাউন্ট খুলুন', 'এক মিনিটের কম সময় লাগে। কার্ড লাগবে না।'], ['পণ্য যোগ করুন', 'নিজে লিখুন অথবা CSV ফাইল ইমপোর্ট করুন।'], ['যুক্ত করুন ও পরীক্ষা করুন', 'প্লেগ্রাউন্ডে বট পরীক্ষা করুন, তারপর মেসেঞ্জার পেজ যুক্ত করুন।']],
     pricingTitle: 'সহজ মাসিক মূল্য', pricingText: 'ক্যাটালগ থেকে উত্তর সবসময় সীমাহীন। প্ল্যানভেদে AI উত্তরের সংখ্যা আলাদা। বিকাশ বা নগদে পেমেন্ট করুন।',
-    perMonth: '/মাস', free: 'ফ্রি', choose: 'বেছে নিন', getStarted: 'শুরু করুন',
+    perMonth: '/মাস', days: 'দিন', from: 'শুরু', aiReplies: 'AI রিপ্লাই / মাস', popular: 'সবচেয়ে জনপ্রিয়', free: 'ফ্রি', choose: 'বেছে নিন', getStarted: 'শুরু করুন',
     faqTitle: 'বিক্রেতাদের সাধারণ প্রশ্ন',
     faqs: [
       ['টেকনিক্যাল জ্ঞান লাগবে?', 'না। ফেসবুক চালাতে পারলেই GrowUp AI সেটআপ করতে পারবেন। পণ্য যোগ করে প্লেগ্রাউন্ডে বট পরীক্ষা করুন।'],
@@ -132,14 +132,20 @@ const T = {
   },
 };
 
+const period = (days, t) => days === 30 ? t.perMonth : ` / ${days} ${t.days}`;
 function planCards(plans, t, buttonFor) {
-  return plans.map(plan => `<div class="plan ${plan.id === 'basic' ? 'featured' : ''}">
-      ${plan.id === 'basic' ? '<span class="badge">Most popular</span>' : ''}
+  return plans.map(plan => {
+    const next = plan.next_change;
+    const nextLine = next && (next.price_minor !== plan.price_minor || next.days !== plan.days || next.ai_replies !== plan.ai_replies)
+      ? `<p class="nextchange">${e(t.from)} ${date(next.effective_from)}: ${next.price_minor ? `${money(next.price_minor)}${e(period(next.days, t))}` : e(t.free)} · ${next.ai_replies.toLocaleString('en')} ${e(t.aiReplies)}</p>` : '';
+    return `<div class="plan ${plan.featured ? 'featured' : ''}">
+      ${plan.featured ? `<span class="badge">${e(t.popular)}</span>` : ''}
       <h3>${e(plan.name)}</h3>
-      <div class="price">${plan.price_minor ? `${money(plan.price_minor)}<small>${e(t.perMonth)}</small>` : e(t.free)}</div>
+      <div class="price">${plan.price_minor ? `${money(plan.price_minor)}<small>${e(period(plan.days, t))}</small>` : e(t.free)}</div>
+      ${nextLine}
       <ul>${plan.features.map(feature => `<li>${e(feature)}</li>`).join('')}</ul>
       ${buttonFor(plan)}
-    </div>`).join('');
+    </div>`; }).join('');
 }
 
 async function landing() {
@@ -185,7 +191,7 @@ async function landing() {
     plansCache = plansCache || (await api('/public/plans')).plans;
     if (!$('#plangrid')) return; // the visitor already left the landing page
     $('#plangrid').innerHTML = planCards(plansCache, t, plan =>
-      `<button class="${plan.id === 'basic' ? '' : 'secondary'}" data-plan="${e(plan.id)}">${e(plan.price_minor ? `${t.choose} ${plan.name}` : t.getStarted)}</button>`);
+      `<button class="${plan.featured ? '' : 'secondary'}" data-plan="${e(plan.id)}">${e(plan.price_minor ? `${t.choose} ${plan.name}` : t.getStarted)}</button>`);
     $$('[data-plan]').forEach(button => { button.onclick = () => { pendingPlan = button.dataset.plan === 'free' ? null : button.dataset.plan; auth(true); }; });
   } catch { if ($('#plangrid')) $('#plangrid').innerHTML = '<div class="empty">Pricing is unavailable right now.</div>'; }
 }
@@ -321,13 +327,13 @@ function forgotPassword(prefill = '') {
 
 // ---------- seller workspace ----------
 const sellerNav = ['Overview', 'Products', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Bot replies', 'Channels', 'AI settings', 'Subscription', 'Settings'];
-const adminNav = ['Overview', 'Sellers', 'Payments', 'Payment methods', 'Messenger', 'AI providers', 'Settings'];
-const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉', 'AI providers': '✧' };
+const adminNav = ['Overview', 'Sellers', 'Plans', 'Payments', 'Payment methods', 'Messenger', 'AI providers', 'Settings'];
+const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉', 'AI providers': '✧', Plans: '◇' };
 
 function shell(content) {
   const sub = subscription?.subscription;
   const planLine = user.role === 'seller' && sub
-    ? `<div class="planmini"><strong>${e(sub.effective_plan.toUpperCase())} plan</strong><br><small>AI replies ${sub.ai_used}/${sub.ai_limit}</small><progress max="${sub.ai_limit}" value="${sub.ai_used}"></progress></div>`
+    ? `<div class="planmini"><strong>${e((sub.plan_name || sub.effective_plan).toUpperCase())} plan</strong><br><small>AI replies ${sub.ai_used}/${sub.ai_limit}</small><progress max="${sub.ai_limit}" value="${sub.ai_used}"></progress></div>`
     : '<div class="planmini"><small>LOCAL WORKSPACE · V1 MVP</small></div>';
   root.innerHTML = `<div class="shell"><aside><div class="brand">GrowUp<b> AI</b></div>
     ${(user.role === 'admin' ? adminNav : sellerNav).map(name => `<button class="nav ${name === page ? 'active' : ''}" data-nav="${e(name)}" ${name === page ? 'aria-current="page"' : ''}><span aria-hidden="true">${icons[name]}</span> ${e(name)}</button>`).join('')}
@@ -570,7 +576,7 @@ function subscriptionPage() {
     ${waiting ? `<div class="notice">Your payment of <strong>${money(waiting.amount_minor)}</strong> via ${e(waiting.method)} (TrxID ${e(waiting.trx_id)}) for the <strong>${e(waiting.plan)}</strong> plan is waiting for verification.</div>` : ''}
     <div class="plangrid">${planCards(plans, T.en, plan => {
       if (plan.id === 'free') return `<button class="secondary" disabled>${sub.effective_plan === 'free' ? 'Current plan' : 'Included'}</button>`;
-      const label = sub.effective_plan === plan.id ? 'Renew for 30 days' : `Upgrade to ${plan.name}`;
+      const label = sub.effective_plan === plan.id ? `Renew for ${plan.days} days` : `Get ${plan.name}`;
       return `<button data-buy="${e(plan.id)}" ${waiting ? 'disabled' : ''}>${e(label)}</button>`;
     })}</div>
     <div id="payform"></div>
@@ -610,7 +616,7 @@ function subscriptionPage() {
       const data = Object.fromEntries(new FormData(ev.target));
       try {
         $('#paysubmit').disabled = true;
-        await api('/portal/subscription/request', { plan: planId, method_id: data.method_id, sender: data.sender, trx_id: data.trx_id });
+        await api('/portal/subscription/request', { plan: planId, amount_minor: plan.price_minor, method_id: data.method_id, sender: data.sender, trx_id: data.trx_id });
         pendingPlan = null; toast('Payment submitted. The admin will verify it soon.'); await load();
       } catch (err) { $('#payerror').textContent = err.message; $('#paysubmit').disabled = false; }
     };
@@ -725,14 +731,14 @@ async function thread(id) {
 async function adminRender() {
   try {
     if (page === 'Overview') {
-      const [{ sellers }, { payments }] = await Promise.all([api('/admin/sellers'), api('/admin/payments')]);
+      const [{ sellers }, { payments }, { plans }] = await Promise.all([api('/admin/sellers'), api('/admin/payments'), api('/admin/plans')]);
       const month = new Date().toISOString().slice(0, 7);
       const revenue = payments.filter(p => p.status === 'approved' && String(p.decided_at).startsWith(month)).reduce((sum, p) => sum + p.amount_minor, 0);
       const pendingCount = payments.filter(p => p.status === 'pending').length;
       shell(heading('Platform administration', 'Sellers, plans and payments.') +
         (pendingCount ? `<div class="notice">${pendingCount} payment(s) waiting for verification. <button class="link" data-goto="Payments">Review now</button></div>` : '') +
         `<div class="grid">${metric('Sellers', sellers.length)}${metric('Paid plans active', sellers.filter(s => s.subscription.effective_plan !== 'free').length)}${metric('Pending payments', pendingCount)}${metric('Revenue this month', money(revenue))}</div>
-        <div class="card"><h2>Plan mix</h2>${['free', 'basic', 'pro'].map(plan => { const n = sellers.filter(s => s.subscription.effective_plan === plan).length; return `<p>${e(plan)} · ${n}</p><progress max="${Math.max(1, sellers.length)}" value="${n}"></progress>`; }).join('')}
+        <div class="card"><h2>Plan mix</h2>${plans.map(plan => { const n = sellers.filter(s => s.subscription.effective_plan === plan.id).length; return `<p>${e(plan.current?.name || plan.id)} · ${n}</p><progress max="${Math.max(1, sellers.length)}" value="${n}"></progress>`; }).join('')}
         <p class="muted">Suspended sellers: ${sellers.filter(s => s.subscription.status === 'suspended').length}</p></div>`);
       $$('[data-goto]').forEach(b => { b.onclick = () => { page = b.dataset.goto; render(); }; });
       return;
@@ -740,6 +746,7 @@ async function adminRender() {
     if (page === 'Sellers') { await adminSellers(); return; }
     if (page === 'Payments') { await adminPayments(); return; }
     if (page === 'Payment methods') { await adminPaymentMethods(); return; }
+    if (page === 'Plans') { await adminPlans(); return; }
     if (page === 'Messenger') { await adminMessenger(); return; }
     if (page === 'AI providers') { await adminAiProviders(); return; }
     const { accounts } = await api('/admin/accounts');
@@ -753,7 +760,8 @@ async function adminRender() {
 }
 
 async function adminSellers() {
-  const { sellers } = await api('/admin/sellers');
+  const [{ sellers }, { plans }] = await Promise.all([api('/admin/sellers'), api('/admin/plans')]);
+  adminPlanOptions = plans.filter(p => p.current).map(p => [p.id, p.current.name + (p.archived ? ' (hidden)' : '')]);
   const selected = sellers.find(s => s.tenant_id === adminSelected);
   shell(heading('Sellers', 'Plans, usage and account controls.') +
     `<div class="card">${table(['Seller', 'Plan', 'Expires', 'Status', 'AI replies', 'Products / orders', ''], sellers.map(s =>
@@ -771,7 +779,7 @@ function manageCard(s) {
     ${sub.status === 'suspended' ? `<p class="notice warn">Suspended: ${e(sub.suspended_reason || 'no reason given')}. The seller cannot sign in and the bot does not reply.</p>` : ''}
     <div class="two">
       <div><h3>Plan</h3><p>Current: <strong>${e(sub.effective_plan)}</strong>${sub.expires_at ? ` until ${date(sub.expires_at)}` : ''}</p>
-        <form id="planform" class="formgrid"><div><label for="plan">Plan</label><select id="plan" name="plan"><option value="free">Free</option><option value="basic">Basic</option><option value="pro">Pro</option></select></div>
+        <form id="planform" class="formgrid"><div><label for="plan">Plan</label><select id="plan" name="plan">${adminPlanOptions.map(([id, name]) => `<option value="${e(id)}">${e(name)}</option>`).join('')}</select></div>
         <div><label for="days">Days</label><input id="days" name="days" type="number" min="1" max="366" value="30"></div><button class="full">Set plan</button></form></div>
       <div><h3>Account</h3>
         ${sub.status === 'suspended' ? '<button id="reactivate">Reactivate seller</button>' : '<form id="suspendform"><label for="reason">Suspension reason</label><input id="reason" name="reason" minlength="3" maxlength="200" required placeholder="e.g. Unpaid invoice / policy violation"><button class="danger">Suspend seller</button></form>'}
@@ -1005,6 +1013,86 @@ function methodDetails(m) {
     : [['Method', m.name], ['Account number', m.account_number], ...(m.account_name ? [['Account name', m.account_name]] : [])];
   return `<dl class="methoddetails">${rows.map(([k, v]) => `<dt>${e(k)}</dt><dd>${e(v)}</dd>`).join('')}</dl>` +
     (m.note ? `<p class="notice methodnote"><strong>Note:</strong> ${e(m.note)}</p>` : '');
+}
+
+async function adminPlans() {
+  const { plans } = await api('/admin/plans');
+  const today = new Date(Date.now() + 6 * 3600000).toISOString().slice(0, 10); // Dhaka date
+  const price = v => v.price_minor ? `${money(v.price_minor)} / ${v.days} days` : 'Free';
+  const summary = v => `${price(v)} · ${v.ai_replies.toLocaleString('en')} AI replies a month`;
+  shell(heading('Plans', 'Prices, AI reply limits and features of the subscription plans. Changes can start today or on a later date.') +
+    `<div class="card"><div class="row"><h2>Plans</h2><button id="addplan">+ Add a new plan</button></div>
+    <div id="planeditor"></div>
+    ${table(['Plan', 'Now', 'Scheduled changes', 'Paying sellers', 'For sale', ''], plans.map(p => `<tr>
+      <td><strong>${e(p.current?.name || p.scheduled[0]?.name || p.id)}</strong><br><small>${e(p.id)} · position ${p.position}</small>${p.featured ? '<br><span class="pill pill-on">Most popular</span>' : ''}</td>
+      <td class="wrapcell">${p.current ? `${e(summary(p.current))}<br><small>since ${p.current.effective_from ? date(p.current.effective_from) : 'the start'}</small>` : '<small>Starts later</small>'}</td>
+      <td class="wrapcell">${p.scheduled.length ? p.scheduled.map(v => `<div class="scheduled"><strong>From ${date(v.effective_from)}</strong>: ${v.name !== p.current?.name ? `${e(v.name)}, ` : ''}${e(summary(v))} <button class="link" data-cancelchange="${e(p.id)}|${e(v.id)}">Cancel</button></div>`).join('') : '—'}</td>
+      <td>${p.active_subscribers ?? '—'}</td>
+      <td>${status(p.archived ? 'hidden' : 'shown')}</td>
+      <td class="actions"><button class="secondary" data-editplan="${e(p.id)}">Change</button><button class="secondary" data-plansettings="${e(p.id)}">Settings</button></td></tr>`))}
+    <div class="notice"><strong>How changes apply:</strong> the price and number of days apply to payments made from the start date; sellers keep the time they already paid for.
+    The AI reply limit and features apply to everyone on the plan from the start date. Sellers see an upcoming price change on their Subscription page.</div></div>`);
+
+  const featuresText = v => (v?.features || []).join('\n');
+  const form = (p) => {
+    const v = p ? (p.scheduled.at(-1) || p.current) : null;
+    const free = p?.id === 'free';
+    $('#planeditor').innerHTML = `<form id="planform2" class="card replyform"><h3>${p ? `Change ${e(v?.name || p.id)}` : 'New plan'}</h3>
+      <div class="formgrid">
+        <div><label for="pl-name">Plan name</label><input id="pl-name" name="name" required minlength="2" maxlength="40" value="${e(v?.name || '')}" placeholder="e.g. Business"></div>
+        <div><label for="pl-price">Price (taka)</label><input id="pl-price" name="price" type="number" min="${free ? 0 : 1}" max="1000000" step="1" required ${free ? 'readonly' : ''} value="${v ? v.price_minor / 100 : ''}"></div>
+        <div><label for="pl-days">Days per payment</label><input id="pl-days" name="days" type="number" min="1" max="366" required ${free ? 'readonly' : ''} value="${v?.days ?? 30}"></div>
+        <div><label for="pl-ai">AI replies per month</label><input id="pl-ai" name="ai_replies" type="number" min="0" max="1000000" required value="${v?.ai_replies ?? ''}"></div>
+        <div class="full"><label for="pl-features">Features (one per line, at most 8)</label><textarea id="pl-features" name="features" rows="4" maxlength="800">${e(featuresText(v))}</textarea></div>
+        <div><label for="pl-start">Starts on</label><input id="pl-start" name="starts_on" type="date" min="${today}" value="${today}" required>
+          <small class="muted">Today means right now. A later date starts at midnight (Bangladesh time).</small></div>
+      </div>
+      ${free ? '<p class="muted">The Free plan always costs nothing; you can change its name, AI replies and features.</p>' : ''}
+      <div id="planerror" class="formerror" role="alert"></div>
+      <div class="row"><button type="button" class="secondary" id="plancancel">Cancel</button><button>${p ? 'Save change' : 'Add plan'}</button></div></form>`;
+    $('#plancancel').onclick = () => { $('#planeditor').innerHTML = ''; };
+    $('#planform2').onsubmit = async ev => {
+      ev.preventDefault();
+      const f = Object.fromEntries(new FormData(ev.target));
+      const body = { name: f.name, ai_replies: Number(f.ai_replies), features: String(f.features || '').split('\n').map(x => x.trim()).filter(Boolean),
+        starts_on: f.starts_on === today ? '' : f.starts_on };
+      if (!free) Object.assign(body, { price_minor: Math.round(Number(f.price) * 100), days: Number(f.days) });
+      const when = body.starts_on ? `from ${date(Date.parse(body.starts_on + 'T00:00:00+06:00'))}` : 'now';
+      if (p && !confirm(`Apply this change to ${v?.name || p.id} ${when}?`)) return;
+      try {
+        await api(p ? `/admin/plans/${p.id}` : '/admin/plans', body);
+        toast(p ? `Plan change saved (${when})` : 'Plan added'); adminPlans();
+      } catch (err) { $('#planerror').textContent = err.message; }
+    };
+    $('#pl-name').focus();
+  };
+  const settings = (p) => {
+    $('#planeditor').innerHTML = `<form id="plansettings" class="card replyform"><h3>Settings: ${e(p.current?.name || p.id)}</h3>
+      <div class="formgrid">
+        <div><label for="ps-pos">Position in the list</label><input id="ps-pos" name="position" type="number" min="1" max="99" value="${p.position}"></div>
+        <label class="inline full"><input type="checkbox" name="featured" ${p.featured ? 'checked' : ''}> Mark as "Most popular"</label>
+        ${p.id === 'free' ? '' : `<label class="inline full"><input type="checkbox" name="shown" ${p.archived ? '' : 'checked'}> Show to sellers (hidden plans cannot be bought; sellers already on it keep it until it ends)</label>`}
+      </div>
+      <div id="planerror" class="formerror" role="alert"></div>
+      <div class="row"><button type="button" class="secondary" id="plancancel">Cancel</button><button>Save settings</button></div></form>`;
+    $('#plancancel').onclick = () => { $('#planeditor').innerHTML = ''; };
+    $('#plansettings').onsubmit = async ev => {
+      ev.preventDefault();
+      const f = new FormData(ev.target);
+      const body = { position: Number(f.get('position')), featured: f.get('featured') === 'on' };
+      if (p.id !== 'free') body.archived = f.get('shown') !== 'on';
+      try { await api(`/admin/plans/${p.id}/settings`, body); toast('Plan settings saved'); adminPlans(); }
+      catch (err) { $('#planerror').textContent = err.message; }
+    };
+  };
+  $('#addplan').onclick = () => form(null);
+  $$('[data-editplan]').forEach(b => { b.onclick = () => form(plans.find(p => p.id === b.dataset.editplan)); });
+  $$('[data-plansettings]').forEach(b => { b.onclick = () => settings(plans.find(p => p.id === b.dataset.plansettings)); });
+  $$('[data-cancelchange]').forEach(b => { b.onclick = async () => {
+    const [planId, versionId] = b.dataset.cancelchange.split('|');
+    if (!confirm('Cancel this scheduled change?')) return;
+    try { await api(`/admin/plans/${planId}/changes/${versionId}`, undefined, 'DELETE'); toast('Scheduled change cancelled'); adminPlans(); } catch (err) { toast(err.message); }
+  }; });
 }
 
 async function adminPaymentMethods() {

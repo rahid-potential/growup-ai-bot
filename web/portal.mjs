@@ -14,7 +14,6 @@ import { facebookLoginUrl, pagesFromLoginCode, setPageSubscription } from '../sr
 import { callModel, PROVIDERS } from '../src/ai-providers.mjs';
 import { TOOLS } from '../src/agent.mjs';
 import { seedDemoShop } from '../src/demo.mjs';
-import { publicPlans } from '../src/plans.mjs';
 import { MAX_IMAGE_REQUEST_BYTES } from '../src/images.mjs';
 
 const IMAGE_UPLOAD = /^\/api\/products\/[A-Z0-9_-]{1,40}\/image(?:\/delete)?$/;
@@ -259,13 +258,22 @@ export async function createPortal(env = process.env, { database, mailer, graphF
       const provider = String(body.provider || '');
       if (!PROVIDERS[provider]) fail(400, 'Unknown AI provider');
       const chosen = await store.aiProviderForCheck(provider);
+      const target = { ...chosen, ...(aiFetch ? { fetchImpl: aiFetch } : {}) };
+      const system = 'This is a connection check for a shop assistant. Use search_products to look for the product, then answer in one short sentence.';
+      const transcript = [{ role: 'user', text: 'Do you have a black t-shirt?' }];
+      let step = 'first request';
       try {
-        const out = await callModel({ ...chosen, ...(aiFetch ? { fetchImpl: aiFetch } : {}) }, {
-          system: 'This is a connection check. Reply with the single word OK.', transcript: [{ role: 'user', text: 'Connection check' }], tools: TOOLS.slice(0, 1),
-        });
-        return send(res, 200, { ok: true, message: `Working. The model answered${out.text ? '' : ' (with a tool call)'}.` });
+        const first = await callModel(target, { system, transcript, tools: TOOLS });
+        if (first.toolCalls.length) {
+          // Second request: send a tool result back, as a real chat does.
+          step = 'tool result request';
+          transcript.push({ role: 'assistant', text: first.text, toolCalls: first.toolCalls },
+            { role: 'tool', results: first.toolCalls.map(c => ({ id: c.id, name: c.name, content: JSON.stringify({ matches: [{ sku: 'TEST-1', name: 'Cotton T-shirt', variant: 'Black / M', price_taka: 650, available: true }] }) })) });
+          await callModel(target, { system, transcript, tools: TOOLS });
+        }
+        return send(res, 200, { ok: true, message: `Working. The model ${first.toolCalls.length ? 'used a tool and answered' : 'answered'}.` });
       } catch (error) {
-        return send(res, 200, { ok: false, message: `Not working: ${error?.name === 'ProviderError' ? error.message : 'request failed'}.` });
+        return send(res, 200, { ok: false, message: `Not working (${step}): ${error?.name === 'ProviderError' ? error.message : 'request failed'}.` });
       }
     }
     const aiKey = /^\/admin\/ai\/(anthropic|openai|gemini)$/.exec(path);
@@ -279,6 +287,15 @@ export async function createPortal(env = process.env, { database, mailer, graphF
       if (!removed) fail(404, 'This seller has no connected Page');
       await unsubscribe(removed);
       return send(res, 200, { status: 'disconnected' });
+    }
+    if (path === '/admin/plans' && method === 'GET') return send(res, 200, { plans: await store.listPlansAdmin() });
+    if (path === '/admin/plans' && method === 'POST') return send(res, 201, { plan: await store.createPlan(body) });
+    const planRoute = /^\/admin\/plans\/([a-z][a-z0-9-]{1,23})(?:\/(settings)|\/changes\/([a-f0-9-]{36}))?$/.exec(path);
+    if (planRoute) {
+      const [, planId, settings, versionId] = planRoute;
+      if (versionId && method === 'DELETE') return send(res, 200, await store.cancelPlanChange(planId, versionId));
+      if (settings && method === 'POST') return send(res, 200, { plan: await store.updatePlanSettings(planId, body) });
+      if (!settings && !versionId && method === 'POST') return send(res, 200, { plan: await store.changePlan(planId, body) });
     }
     if (path === '/admin/payment-methods') {
       if (method === 'GET') return send(res, 200, { methods: await store.listPaymentMethods() });
@@ -341,7 +358,7 @@ export async function createPortal(env = process.env, { database, mailer, graphF
     if (path === '/portal/subscription' && method === 'GET') {
       const payments = (await store.listPayments({ tenantId: a.tenant })).map(p => ({ ...p, sender: maskPhone(p.sender) }));
       const methods = (await store.listPaymentMethods({ activeOnly: true })).map(({ active, created_at, ...m }) => m);
-      return send(res, 200, { subscription, plans: publicPlans(), payments, payment_methods: methods });
+      return send(res, 200, { subscription, plans: await store.publicPlans(), payments, payment_methods: methods });
     }
     if (path === '/portal/subscription/request' && method === 'POST') {
       const payment = await store.requestPayment(a.tenant, body);
@@ -635,7 +652,7 @@ export async function createPortal(env = process.env, { database, mailer, graphF
         res.setHeader('Content-Type', ASSETS[path].type);
         return res.end(ASSETS[path].body);
       }
-      if (path === '/public/plans' && method === 'GET') return send(res, 200, { plans: publicPlans() });
+      if (path === '/public/plans' && method === 'GET') return send(res, 200, { plans: await store.publicPlans() });
 
       let body = null;
       if (method === 'POST') {

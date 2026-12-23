@@ -867,3 +867,72 @@ test('test Messenger messages run the real pipeline without Facebook and are nev
   }
   assert.equal(sent.length, 0, 'test replies never reach Facebook, even in live mode');
 });
+
+test('plans: admin changes from a start date, adds and hides plans; payments use the price in force', async (t) => {
+  const store = await createStore({}, randomBytes(32).toString('base64'));
+  t.after(() => store.close());
+  const dhaka = ms => new Date(ms + 6 * 3600000).toISOString().slice(0, 10);
+  const day = 86400000, now = Date.now();
+  assert.deepEqual((await store.publicPlans()).map(p => [p.id, p.price_minor, p.days, p.featured]),
+    [['free', 0, 30, false], ['basic', 49900, 30, true], ['pro', 149900, 30, false]], 'the starting plans');
+  const basic = { name: 'Basic', price_minor: 59900, days: 30, ai_replies: 2000, features: ['Everything in Free', '2,000 AI replies / month'] };
+
+  // Bad input is refused.
+  for (const [plan, bad, status] of [['basic', { ...basic, starts_on: dhaka(now - 2 * day) }, 400], ['basic', { ...basic, starts_on: '2026-02-30' }, 400],
+    ['basic', { ...basic, price_minor: 0 }, 400], ['basic', { ...basic, days: 0 }, 400], ['basic', { ...basic, features: Array(9).fill('x') }, 400],
+    ['basic', { ...basic, price: 1 }, 400], ['free', { ...basic, price_minor: 100 }, 400], ['gold', basic, 404]]) {
+    await assert.rejects(() => store.changePlan(plan, bad), { status }, JSON.stringify(bad));
+  }
+  await assert.rejects(() => store.updatePlanSettings('free', { archived: true }), { status: 400 });
+
+  // A change scheduled for tomorrow does not touch today's price; sellers see it coming.
+  const scheduled = await store.changePlan('basic', { ...basic, starts_on: dhaka(now + day) });
+  const later = await store.changePlan('basic', { ...basic, price_minor: 69900, starts_on: dhaka(now + 10 * day) });
+  assert.equal(scheduled.current.price_minor, 49900);
+  assert.equal(later.scheduled.length, 2);
+  await store.cancelPlanChange('basic', later.scheduled[1].id);
+  await assert.rejects(() => store.cancelPlanChange('basic', later.scheduled[1].id), { status: 404 });
+  await assert.rejects(() => store.cancelPlanChange('basic', scheduled.current.id), { status: 404 }, 'a change already in force cannot be cancelled');
+  const shown = (await store.publicPlans()).find(p => p.id === 'basic');
+  assert.equal(shown.price_minor, 49900);
+  assert.equal(shown.next_change.price_minor, 59900);
+
+  // A new plan, bought at its own price and length.
+  const created = await store.createPlan({ name: 'Business', price_minor: 299900, days: 90, ai_replies: 20000, features: ['Everything in Pro'] });
+  assert.equal(created.id, 'business');
+  assert.equal((await store.createPlan({ name: 'Business', price_minor: 100, days: 1, ai_replies: 0, features: [] })).id, 'business-2');
+  const { tenant } = await store.createTenant({ name: 'Plan Shop' });
+  const bkash = await store.savePaymentMethod({ kind: 'mobile', name: 'bKash', account_number: '01711111111' });
+  const order = { plan: 'business', method_id: bkash.id, trx_id: 'BIZ1234567', sender: '01712345678' };
+  await assert.rejects(() => store.requestPayment(tenant.id, { ...order, amount_minor: 100 }), { status: 409 });
+  const payment = await store.requestPayment(tenant.id, { ...order, amount_minor: 299900 });
+  assert.deepEqual([payment.amount_minor, payment.days], [299900, 90]);
+  await store.decidePayment(payment.id, 'approve');
+  let sub = await store.subscription(tenant.id);
+  assert.deepEqual([sub.effective_plan, sub.plan_name, sub.ai_limit], ['business', 'Business', 20000]);
+  assert.ok(Math.abs(sub.expires_at - (Date.now() + 90 * day)) < 60000);
+
+  // A change from today applies at once: AI limit for everyone on the plan; old price still accepted for 24 hours.
+  await store.changePlan('business', { name: 'Business', price_minor: 349900, days: 90, ai_replies: 15000, features: ['Everything in Pro'] });
+  sub = await store.subscription(tenant.id);
+  assert.equal(sub.ai_limit, 15000);
+  const other = (await store.createTenant({ name: 'Late Payer' })).tenant;
+  const late = await store.requestPayment(other.id, { ...order, trx_id: 'BIZ7654321', amount_minor: 299900 });
+  assert.equal(late.amount_minor, 299900, 'sent just before the change');
+  const third = (await store.createTenant({ name: 'New Payer' })).tenant;
+  assert.equal((await store.requestPayment(third.id, { ...order, trx_id: 'BIZ0000001' })).amount_minor, 349900);
+
+  // Hidden plans cannot be bought, but sellers on them keep them.
+  await store.updatePlanSettings('business', { archived: true, featured: true });
+  assert.equal((await store.publicPlans()).some(p => p.id === 'business'), false);
+  assert.equal((await store.listPlansAdmin()).filter(p => p.featured).length, 1, 'one "Most popular" plan');
+  const fourth = (await store.createTenant({ name: 'Too Late' })).tenant;
+  await assert.rejects(() => store.requestPayment(fourth.id, { ...order, trx_id: 'BIZ0000002' }), { status: 400 });
+  assert.equal((await store.subscription(tenant.id)).effective_plan, 'business');
+
+  // Two days later the scheduled Basic price is in force and the old one is no longer accepted.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 2 * day });
+  assert.equal((await store.publicPlans()).find(p => p.id === 'basic').price_minor, 59900);
+  await assert.rejects(() => store.requestPayment(fourth.id, { ...order, plan: 'basic', trx_id: 'BAS0000001', amount_minor: 49900 }), { status: 409 });
+  assert.equal((await store.requestPayment(fourth.id, { ...order, plan: 'basic', trx_id: 'BAS0000002', amount_minor: 59900 })).amount_minor, 59900);
+});
