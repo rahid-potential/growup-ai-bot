@@ -16,7 +16,8 @@
     "seller": "node scripts/seller.mjs",
     "test": "node --test --test-concurrency=1 test/*.test.mjs",
     "demo": "node scripts/demo.mjs",
-    "test:email": "node --env-file=.env scripts/test-email.mjs"
+    "test:email": "node --env-file=.env scripts/test-email.mjs",
+    "test:ai": "node --env-file=.env scripts/test-ai.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",

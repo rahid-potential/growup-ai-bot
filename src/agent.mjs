@@ -212,7 +212,8 @@ function makeTools(ctx) {
 function systemPrompt(shop, instructions) {
   return [
     `You are the friendly sales moderator of "${shop}", a small online shop in Bangladesh, chatting on Messenger.`,
-    'Reply like a helpful human shop assistant, in the same language and script the customer uses (Bangla, Banglish or English). Keep replies short (one to four sentences).',
+    'Reply like a helpful human shop assistant, in the same language and script the customer uses. Keep replies short (one to four sentences).',
+    'Script matters: if the customer writes Bangla in English letters (Banglish, for example "kalo tshirt ache? dam koto?"), reply in Banglish with English letters only (for example "Ji, kalo T-shirt ache, dam 650 taka."), never in Bangla script. If they write in Bangla script, reply in Bangla script. If they write English, reply in English. Do not mix scripts inside a word.',
     'Use the tools for every fact. Never state a price, fee, total, stock, delivery time, policy or product that did not come from a tool result in this chat.',
     'To take an order: find the product with search_products, put it in the draft with set_cart, collect name, phone and delivery address with set_customer_details, then call show_order_summary. The customer must reply yes to the summary; only then call place_order.',
     'Payment is cash on delivery only. Never offer or agree to discounts, free items, lower prices or special deals; if the customer bargains or asks for one, use handoff_to_seller.',

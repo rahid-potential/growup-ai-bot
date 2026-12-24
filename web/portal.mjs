@@ -273,7 +273,9 @@ export async function createPortal(env = process.env, { database, mailer, graphF
         }
         return send(res, 200, { ok: true, message: `Working. The model ${first.toolCalls.length ? 'used a tool and answered' : 'answered'}.` });
       } catch (error) {
-        return send(res, 200, { ok: false, message: `Not working (${step}): ${error?.name === 'ProviderError' ? error.message : 'request failed'}.` });
+        const reason = error?.name === 'ProviderError' ? error.message : 'request failed';
+        console.warn(`[ai] check key ${provider} (${target.model || 'default model'}) failed at the ${step}: ${reason}`);
+        return send(res, 200, { ok: false, message: `Not working (${step}): ${reason}.` });
       }
     }
     const aiKey = /^\/admin\/ai\/(anthropic|openai|gemini|groq)$/.exec(path);
