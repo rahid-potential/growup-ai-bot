@@ -338,3 +338,31 @@ test('a refused request shows the provider reason (without keys); Gemini gets ca
   assert.equal(bodies[0].contents[2].parts[0].functionResponse.id, 'fc-77');
   assert.ok(bodies[0].contents.every(c => c.parts.length > 0));
 });
+
+test('Groq uses the OpenAI chat format at Groq\'s own address; the key is only in the header', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ choices: [{ message: { content: null, tool_calls: [{ id: 'call_g1', type: 'function', function: { name: 'search_products', arguments: '{"query":"kalo"}' } }] } }] }), { status: 200 });
+  };
+  const tools = [{ name: 'search_products', description: 'd', parameters: { type: 'object', properties: { query: { type: 'string' } } } }];
+  const out = await callModel({ provider: 'groq', apiKey: 'gsk_test_groq_key_789', model: 'groq-test-model', fetchImpl }, { system: 'S', transcript: [{ role: 'user', text: 'kalo ache?' }], tools });
+  assert.equal(calls[0].url, 'https://api.groq.com/openai/v1/chat/completions');
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer gsk_test_groq_key_789');
+  assert.equal(calls[0].init.body.includes('gsk_test'), false);
+  assert.equal(JSON.parse(calls[0].init.body).model, 'groq-test-model');
+  assert.deepEqual(out.toolCalls, [{ id: 'call_g1', name: 'search_products', args: { query: 'kalo' } }]);
+  await assert.rejects(() => callModel({ provider: 'groq', apiKey: 'gsk_test_groq_key_789', model: '' }, { system: 'S', transcript: [], tools }), /model not set/);
+});
+
+test('model names: Gemini names are tidied (display name, models/ prefix); Groq names may contain a slash', async () => {
+  const { normalizeModel, validModel } = await import('../src/ai-providers.mjs');
+  assert.equal(normalizeModel('gemini', '  Gemini 2.5 Flash '), 'gemini-2.5-flash');
+  assert.equal(normalizeModel('gemini', 'models/gemini-test'), 'gemini-test');
+  assert.equal(validModel('gemini', 'gemini:latest'), false);
+  assert.equal(validModel('groq', 'openai/gpt-oss-test'), true);
+  const urls = [];
+  const fetchImpl = async url => { urls.push(url); return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Hi' }] } }] }), { status: 200 }); };
+  await callModel({ provider: 'gemini', apiKey: 'gm-test-gemini-key-456', model: 'Gemini Test', fetchImpl }, { system: 'S', transcript: [{ role: 'user', text: 'hi' }], tools: [] });
+  assert.equal(urls[0], 'https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent', 'a name saved earlier is tidied too');
+});

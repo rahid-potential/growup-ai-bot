@@ -68,12 +68,12 @@ Sign in with the admin account from `data/portal-login.txt`.
 
 Every admin action is recorded in the core audit log. Automatic payment gateways (SSLCommerz, bKash PGW) need a registered merchant account and are future work.
 
-## AI moderator (Claude, ChatGPT or Gemini)
+## AI moderator (Claude, ChatGPT, Gemini or Groq)
 Without an AI key the bot still works on catalogue rules and commands. With a key, an AI moderator chats with customers in their own words (English, Bangla or Banglish), suggests products and takes the whole order in conversation.
 
-**Adding keys (platform admin):** Admin console → **AI providers**. Each of Claude (Anthropic), ChatGPT (OpenAI) and Gemini (Google) has a card:
+**Adding keys (platform admin):** Admin console → **AI providers**. Each of Claude (Anthropic), ChatGPT (OpenAI), Gemini (Google) and Groq has a card:
 - paste the API key (it is stored encrypted and never shown again, only "Saved ••••last4")
-- type the model name (Claude uses `claude-haiku-5-5` if left empty; ChatGPT and Gemini need the model name from the provider)
+- type the model name (Claude uses `claude-haiku-5-5` if left empty; ChatGPT, Gemini and Groq need the model name from the provider. For Groq, pick a model that supports tool use at console.groq.com)
 - pick its order and tick **Use this provider**, then **Save** and **Check key**
 
 If the first provider fails, the next one is tried. If all fail, or the shop's monthly AI allowance is used up, the rule-based bot answers. The older `.env` setting (`AI_ENABLED=true`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`) still works while no provider is saved in the admin page.

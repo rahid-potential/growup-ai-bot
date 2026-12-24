@@ -862,7 +862,7 @@ async function adminAiProviders() {
       <div class="formgrid">
         <div><label for="key-${e(p.provider)}">API key</label><input id="key-${e(p.provider)}" name="api_key" type="password" autocomplete="off" placeholder="${p.has_key ? `Saved ${e(p.key_hint)} (leave empty to keep)` : 'Paste the API key'}"></div>
         <div><label for="model-${e(p.provider)}">Model name</label><input id="model-${e(p.provider)}" name="model" value="${e(p.model)}" placeholder="${p.default_model ? `${e(p.default_model)} (default)` : 'Model name from the provider'}"></div>
-        <div><label for="pos-${e(p.provider)}">Order</label><select id="pos-${e(p.provider)}" name="position">${[1, 2, 3].map(n => `<option value="${n}" ${p.position === n ? 'selected' : ''}>${n}${n === 1 ? ' (tried first)' : ''}</option>`).join('')}</select></div>
+        <div><label for="pos-${e(p.provider)}">Order</label><select id="pos-${e(p.provider)}" name="position">${providers.map((_, i) => i + 1).map(n => `<option value="${n}" ${p.position === n ? 'selected' : ''}>${n}${n === 1 ? ' (tried first)' : ''}</option>`).join('')}</select></div>
       </div>
       <div class="row"><div class="row"><button>Save</button><button type="button" class="secondary" data-check="${e(p.provider)}" ${p.has_key ? '' : 'disabled'}>Check key</button></div>
         <button type="button" class="danger" data-removekey="${e(p.provider)}" ${p.has_key ? '' : 'disabled'}>Remove key</button></div>

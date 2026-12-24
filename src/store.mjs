@@ -3,7 +3,7 @@ import { openDatabase } from './db.mjs';
 import { AppError, createVault, cleanText, hash, newToken, objectKeys, validProduct } from './security.mjs';
 import { DAY_MS, DHAKA_OFFSET_MS, PLAN_DAYS, PLANS, dhakaDate, usageMonth } from './plans.mjs';
 import { DEFAULT_RULES } from './engine.mjs';
-import { MODEL_NAME, PROVIDERS } from './ai-providers.mjs';
+import { PROVIDERS, normalizeModel, validModel } from './ai-providers.mjs';
 
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
   'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
@@ -11,7 +11,7 @@ const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 
   'messenger_pages', 'messenger_connects', 'ai_providers', 'bot_settings', 'plans', 'plan_versions'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '8';
+const SCHEMA_VERSION = '9';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -137,7 +137,7 @@ const SCHEMA_SQL = `
   );
   -- AI providers chosen by the admin; API keys are encrypted.
   CREATE TABLE IF NOT EXISTS ai_providers (
-    provider TEXT PRIMARY KEY CHECK(provider IN ('anthropic','openai','gemini')), key_enc TEXT,
+    provider TEXT PRIMARY KEY, key_enc TEXT,
     model TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 1, enabled BOOLEAN NOT NULL DEFAULT FALSE, updated_at TEXT NOT NULL
   );
   -- Per-shop bot settings: the AI moderator switch and the seller's notes for it.
@@ -166,6 +166,8 @@ const SCHEMA_SQL = `
   ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_plan_check;
   ALTER TABLE payments DROP CONSTRAINT IF EXISTS payments_plan_check;
   ALTER TABLE payments ADD COLUMN IF NOT EXISTS days INTEGER;
+  -- v9: the provider list is checked in code (Groq added), not by a fixed database list.
+  ALTER TABLE ai_providers DROP CONSTRAINT IF EXISTS ai_providers_provider_check;
   CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
   CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
   CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(tenant_id,created_at);
@@ -777,10 +779,14 @@ export async function createStore(database = {}, dataKey) {
       objectKeys(input, ['provider', 'api_key', 'model', 'position', 'enabled']);
       const provider = String(input.provider || '');
       if (!PROVIDERS[provider]) throw new AppError(400, 'Unknown AI provider');
-      const model = String(input.model ?? '').trim();
-      if (model && !MODEL_NAME.test(model)) throw new AppError(400, 'Model name can use letters, numbers, dots, dashes and colons only');
+      const model = normalizeModel(provider, input.model);
+      if (model && !validModel(provider, model)) {
+        throw new AppError(400, provider === 'gemini' ? 'Gemini model names look like gemini-…-flash (small letters, numbers, dots and dashes)'
+          : 'Model name can use letters, numbers, dots, dashes, slashes and colons only');
+      }
       const position = Number(input.position ?? 1);
-      if (!Number.isSafeInteger(position) || position < 1 || position > 3) throw new AppError(400, 'Order must be 1, 2 or 3');
+      const most = Object.keys(PROVIDERS).length;
+      if (!Number.isSafeInteger(position) || position < 1 || position > most) throw new AppError(400, `Order must be 1 to ${most}`);
       if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw new AppError(400, 'Invalid switch');
       const key = input.api_key === undefined || input.api_key === '' ? null : String(input.api_key).trim();
       if (key !== null && !/^[\x21-\x7e]{10,300}$/.test(key)) throw new AppError(400, 'That does not look like an API key');

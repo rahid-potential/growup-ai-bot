@@ -15,10 +15,22 @@ export const PROVIDERS = {
   anthropic: { label: 'Claude (Anthropic)', defaultModel: 'claude-haiku-5-5' },
   openai: { label: 'ChatGPT (OpenAI)', defaultModel: '' },
   gemini: { label: 'Gemini (Google)', defaultModel: '' },
+  groq: { label: 'Groq', defaultModel: '' },
 };
 const TIMEOUT_MS = 15000;
 const MAX_TOKENS = 1024;
-export const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+export const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
+const GEMINI_MODEL = /^[a-z0-9][a-z0-9.-]{0,99}$/;
+/**
+ * Tidies a typed model name. Gemini names are lowercase ids such as "gemini-x-flash": a copied
+ * "models/..." prefix is removed and a display name like "Gemini X Flash" becomes "gemini-x-flash".
+ */
+export function normalizeModel(provider, model) {
+  const name = String(model ?? '').trim();
+  if (provider !== 'gemini') return name;
+  return name.replace(/^models\//i, '').toLowerCase().replace(/\s+/g, '-');
+}
+export const validModel = (provider, model) => provider === 'gemini' ? GEMINI_MODEL.test(model) : MODEL_NAME.test(model);
 
 export class ProviderError extends Error {
   constructor(reason) { super(reason); this.name = 'ProviderError'; }
@@ -98,7 +110,11 @@ async function postJson(fetchImpl, url, headers, body) {
     });
     if (response.status === 401 || response.status === 403) throw new ProviderError('the API key was refused');
     if (response.status === 404) throw new ProviderError('model not found');
-    if (response.status === 429) throw new ProviderError('rate limited or out of credit');
+    if (response.status === 429) {
+      // Say which limit was hit (per minute, per day, or none on this model), as the provider explains it.
+      const reason = providerReason((await response.text().catch(() => '')).slice(0, 20000)).slice(0, 160);
+      throw new ProviderError(`rate limited or out of credit${reason ? `: ${reason}` : ''}`);
+    }
     if (!response.ok) {
       const reason = providerReason((await response.text().catch(() => '')).slice(0, 20000));
       throw new ProviderError(`request failed (${response.status})${reason ? `: ${reason}` : ''}`);
@@ -114,7 +130,10 @@ async function postJson(fetchImpl, url, headers, body) {
   }
 }
 
-async function callOpenAI({ apiKey, model, fetchImpl = globalThis.fetch }, { system, transcript, tools }) {
+// Groq speaks the same chat-completions format as OpenAI, at its own fixed address.
+const CHAT_URLS = { openai: 'https://api.openai.com/v1/chat/completions', groq: 'https://api.groq.com/openai/v1/chat/completions' };
+
+async function callOpenAI({ provider = 'openai', apiKey, model, fetchImpl = globalThis.fetch }, { system, transcript, tools }) {
   const messages = [{ role: 'system', content: system }];
   for (const item of tidy(transcript)) {
     if (item.role === 'user') messages.push({ role: 'user', content: item.text });
@@ -122,7 +141,7 @@ async function callOpenAI({ apiKey, model, fetchImpl = globalThis.fetch }, { sys
       ...(item.toolCalls?.length ? { tool_calls: item.toolCalls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } })) } : {}) });
     else for (const r of item.results) messages.push({ role: 'tool', tool_call_id: r.id, content: r.content });
   }
-  const data = await postJson(fetchImpl, 'https://api.openai.com/v1/chat/completions', { Authorization: `Bearer ${apiKey}` }, {
+  const data = await postJson(fetchImpl, CHAT_URLS[provider], { Authorization: `Bearer ${apiKey}` }, {
     model, messages, max_completion_tokens: MAX_TOKENS,
     tools: tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })),
   });
@@ -144,8 +163,10 @@ function geminiSchema(schema) {
   return rest;
 }
 
-async function callGemini({ apiKey, model, fetchImpl = globalThis.fetch }, { system, transcript, tools }) {
-  if (!MODEL_NAME.test(model || '')) throw new ProviderError('model not set');
+async function callGemini({ apiKey, model: typed, fetchImpl = globalThis.fetch }, { system, transcript, tools }) {
+  const model = normalizeModel('gemini', typed);
+  if (!model) throw new ProviderError('model not set');
+  if (!GEMINI_MODEL.test(model)) throw new ProviderError('the model name should look like gemini-…, in small letters');
   const contents = tidy(transcript).map(item => {
     if (item.role === 'user') return { role: 'user', parts: [{ text: item.text }] };
     if (item.role === 'assistant') return { role: 'model', parts: [
@@ -173,13 +194,14 @@ async function callGemini({ apiKey, model, fetchImpl = globalThis.fetch }, { sys
   };
 }
 
-const CALLERS = { anthropic: callAnthropic, openai: callOpenAI, gemini: callGemini };
+const CALLERS = { anthropic: callAnthropic, openai: callOpenAI, gemini: callGemini, groq: callOpenAI };
 
 /** provider: { provider, apiKey, model, client?, fetchImpl? } */
 export async function callModel(provider, request) {
   const call = CALLERS[provider?.provider];
   if (!call) throw new ProviderError('unknown provider');
   if (!provider.apiKey && !provider.client) throw new ProviderError('no API key');
-  if (provider.provider !== 'anthropic' && !MODEL_NAME.test(provider.model || '')) throw new ProviderError('model not set');
+  if (provider.provider !== 'anthropic' && !normalizeModel(provider.provider, provider.model)) throw new ProviderError('model not set');
+  if (provider.provider !== 'anthropic' && provider.provider !== 'gemini' && !MODEL_NAME.test(provider.model)) throw new ProviderError('model name is not valid');
   return call(provider, request);
 }

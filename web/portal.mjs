@@ -276,7 +276,7 @@ export async function createPortal(env = process.env, { database, mailer, graphF
         return send(res, 200, { ok: false, message: `Not working (${step}): ${error?.name === 'ProviderError' ? error.message : 'request failed'}.` });
       }
     }
-    const aiKey = /^\/admin\/ai\/(anthropic|openai|gemini)$/.exec(path);
+    const aiKey = /^\/admin\/ai\/(anthropic|openai|gemini|groq)$/.exec(path);
     if (aiKey && method === 'DELETE') return send(res, 200, await store.deleteAiKey(aiKey[1]));
     if (path === '/admin/messenger' && method === 'GET') {
       return send(res, 200, { ...facebookStatus(), pages: await store.listMessengerPages() });
