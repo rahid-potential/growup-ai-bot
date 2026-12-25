@@ -484,7 +484,7 @@ export async function createPortal(env = process.env, { database, mailer, graphF
       const [status, result] = await proxy(path, method, body, credential);
       return send(res, status, result);
     }
-    if (/^\/api\/(products(?:\/import)?|orders|conversations|messenger\/(inbox|outbox))(?:\/[a-f0-9-]{36}\/(?:confirm|reject|messages|resume|reply|revoke))?$/.test(path)) {
+    if (/^\/api\/(products(?:\/import)?|orders|conversations|messenger\/(inbox|outbox))(?:\/[a-f0-9-]{36}\/(?:confirm|reject|messages|resume|reply|revoke|takeover))?$/.test(path)) {
       const [status, result] = await proxy(path, method, body, credential);
       return send(res, status, result);
     }

@@ -12,7 +12,7 @@ const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 
   'messenger_pages', 'messenger_connects', 'ai_providers', 'bot_settings', 'plans', 'plan_versions', 'inquiries', 'offers'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '11';
+const SCHEMA_VERSION = '12';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -185,6 +185,7 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS offers_tenant ON offers(tenant_id, ends_at);
   ALTER TABLE orders ADD COLUMN IF NOT EXISTS offer_name TEXT NOT NULL DEFAULT '';
   ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_minor BIGINT NOT NULL DEFAULT 0;
+  ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS bot_enabled BOOLEAN NOT NULL DEFAULT TRUE;
   CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
   CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
   CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(tenant_id,created_at);
@@ -968,20 +969,23 @@ export async function createStore(database = {}, dataKey) {
 
     // ---- Per-shop bot settings ----
     async botSettings(tenantId) {
-      const r = await db.one('SELECT ai_moderator,instructions FROM bot_settings WHERE tenant_id=?', [tenantId]);
-      return { ai_moderator: r ? Boolean(r.ai_moderator) : true, instructions: r?.instructions ?? '' };
+      const r = await db.one('SELECT ai_moderator,instructions,bot_enabled FROM bot_settings WHERE tenant_id=?', [tenantId]);
+      return { bot_enabled: r ? Boolean(r.bot_enabled) : true, ai_moderator: r ? Boolean(r.ai_moderator) : true, instructions: r?.instructions ?? '' };
     },
     async saveBotSettings(tenantId, input) {
-      objectKeys(input, ['ai_moderator', 'instructions']);
+      objectKeys(input, ['ai_moderator', 'instructions', 'bot_enabled']);
       const current = await api.botSettings(tenantId);
       if (input.ai_moderator !== undefined && typeof input.ai_moderator !== 'boolean') throw new AppError(400, 'Invalid switch');
+      if (input.bot_enabled !== undefined && typeof input.bot_enabled !== 'boolean') throw new AppError(400, 'Invalid switch');
+      const botEnabled = input.bot_enabled ?? current.bot_enabled;
       const instructions = input.instructions === undefined ? current.instructions : String(input.instructions).trim();
       if (instructions.length > 1000 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(instructions)) throw new AppError(400, 'Notes for the AI must be at most 1000 characters');
       const aiModerator = input.ai_moderator ?? current.ai_moderator;
-      await db.run(`INSERT INTO bot_settings(tenant_id,ai_moderator,instructions,updated_at) VALUES(?,?,?,?)
-        ON CONFLICT (tenant_id) DO UPDATE SET ai_moderator=excluded.ai_moderator, instructions=excluded.instructions, updated_at=excluded.updated_at`,
-      [tenantId, aiModerator, instructions, at()]);
-      await api.audit(tenantId, 'bot_settings_changed', tenantId);
+      await db.run(`INSERT INTO bot_settings(tenant_id,ai_moderator,instructions,bot_enabled,updated_at) VALUES(?,?,?,?,?)
+        ON CONFLICT (tenant_id) DO UPDATE SET ai_moderator=excluded.ai_moderator, instructions=excluded.instructions,
+        bot_enabled=excluded.bot_enabled, updated_at=excluded.updated_at`,
+      [tenantId, aiModerator, instructions, botEnabled, at()]);
+      await api.audit(tenantId, botEnabled === current.bot_enabled ? 'bot_settings_changed' : (botEnabled ? 'bot_turned_on' : 'bot_turned_off'), tenantId);
       return api.botSettings(tenantId);
     },
 

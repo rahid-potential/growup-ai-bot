@@ -99,6 +99,11 @@ Try it in **Channels → Test Messenger** or the Bot playground; no Facebook Pag
 
 When the AI is off, the rule bot still answers "ami ekta product khujchilam" with "Which product are you looking for? We have: …" (the editable `ask_product` reply).
 
+## Turning the bot off
+**AI settings → Bot replies** turns off every automatic reply for the shop, AI and rule-based alike. Customers' messages are still saved and appear in Live inbox; the seller answers them from the Facebook Page inbox. While it is off, a banner on every seller page says so, with a button to turn it back on. The "AI moderator" switch below it only chooses between AI and rule-based replies.
+
+To answer one customer personally, open the chat in **Live inbox** and press **Take over this chat**: the bot stays quiet in that chat only, until **Resume bot**.
+
 ## Offers (discounts, coupon codes, free delivery)
 Sellers open **Offers** to run a discount: a percent off each item, taka off each item, or free delivery, on all products or chosen ones, with an optional minimum order, a start and end time (Dhaka time) and an optional coupon code. Offers start and stop on their own.
 

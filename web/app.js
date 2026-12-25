@@ -2,7 +2,7 @@
    No inline styles or handlers (the CSP forbids them); every dynamic value goes through e(). */
 const root = document.querySelector('#app');
 let user = null, page = 'Overview', products = [], orders = [], conversations = [], sim = null, chat = [], health = {};
-let subscription = null, plansCache = null, pendingPlan = null, adminTab = 'pending', adminSelected = null, adminPlanOptions = [], inquiryFilter = 'new', inquiryOpen = null;
+let botSettings = null, subscription = null, plansCache = null, pendingPlan = null, adminTab = 'pending', adminSelected = null, adminPlanOptions = [], inquiryFilter = 'new', inquiryOpen = null;
 // Result of a Facebook login (?facebook=...), read once when the page loads.
 let facebookResult = new URLSearchParams(location.search).get('facebook');
 
@@ -414,6 +414,15 @@ const sellerNav = ['Overview', 'Products', 'Offers', 'Orders', 'Customers', 'Liv
 const adminNav = ['Overview', 'Sellers', 'Plans', 'Payments', 'Payment methods', 'Messenger', 'AI providers', 'Inquiries', 'Settings'];
 const icons = { Overview: '◫', Products: '▦', Offers: '%', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉', 'AI providers': '✧', Plans: '◇', Inquiries: '✆' };
 
+// ---------- automatic replies: one switch for the whole shop ----------
+const botOffBanner = () => (user?.role === 'seller' && botSettings?.bot_enabled === false
+  ? '<div class="notice warn botoff" role="status"><strong>Bot replies are off.</strong> Customers get no automatic replies; their messages still arrive in Live inbox. <button class="link" id="boton">Turn bot replies on</button></div>' : '');
+async function setBotEnabled(on) {
+  if (!on && !confirm('Turn off all automatic replies? Customers will get no reply from the bot (AI or rule-based) until you turn it on again. Their messages still arrive in Live inbox.')) return;
+  try { botSettings = await api('/portal/ai', { bot_enabled: on }); toast(on ? 'Bot replies are on' : 'Bot replies are off'); render(); }
+  catch (err) { toast(err.message); }
+}
+
 function shell(content) {
   const sub = subscription?.subscription;
   const planLine = user.role === 'seller' && sub
@@ -423,8 +432,9 @@ function shell(content) {
     ${(user.role === 'admin' ? adminNav : sellerNav).map(name => `<button class="nav ${name === page ? 'active' : ''}" data-nav="${e(name)}" ${name === page ? 'aria-current="page"' : ''}><span aria-hidden="true">${icons[name]}</span> ${e(name)}</button>`).join('')}
     <div class="sidebottom">${planLine}</div></aside>
     <main><header><strong>${e(user.name)} / ${e(page)}</strong><div class="row"><span class="pill">${e(user.role)}</span><button class="secondary" id="logout">Sign out</button></div></header>
-    <section class="content">${content}</section></main></div>`;
+    <section class="content">${botOffBanner()}${content}</section></main></div>`;
   $$('[data-nav]').forEach(button => { button.onclick = () => { page = button.dataset.nav; render(); }; });
+  if ($('#boton')) $('#boton').onclick = () => setBotEnabled(true);
   const active = $('.nav.active'), menu = $('aside');
   if (active && menu.scrollWidth > menu.clientWidth) menu.scrollLeft = active.offsetLeft - (menu.clientWidth - active.offsetWidth) / 2;
   $('#logout').onclick = async () => {
@@ -440,8 +450,8 @@ const metric = (label, value) => `<div class="card"><small>${label}</small><div 
 async function load() {
   if (user.role === 'admin') { render(); return; }
   try {
-    const [p, o, c, h, s] = await Promise.all([api('/api/products'), api('/api/orders'), api('/api/conversations'), api('/portal/health'), api('/portal/subscription')]);
-    products = p.products; orders = o.orders; conversations = c.conversations; health = h; subscription = s;
+    const [p, o, c, h, s, b] = await Promise.all([api('/api/products'), api('/api/orders'), api('/api/conversations'), api('/portal/health'), api('/portal/subscription'), api('/portal/ai')]);
+    products = p.products; orders = o.orders; conversations = c.conversations; health = h; subscription = s; botSettings = b;
     render();
   } catch (err) {
     if (err.status === 401 || err.status === 403) { user = null; auth(false); setTimeout(() => { const node = document.querySelector('#formerror'); if (node) node.textContent = err.message; }); return; }
@@ -460,7 +470,7 @@ function render() {
     const quotaWarning = sub.ai_remaining === 0
       ? `<div class="notice warn">You have used all ${sub.ai_limit} AI replies this month. Customers still get catalogue replies. <button class="link" data-goto="Subscription">Upgrade your plan</button></div>` : '';
     shell(heading('Business overview', 'Your shop at a glance. Refresh the page for the latest numbers.') + quotaWarning +
-      `<div class="hero"><h2>Welcome, ${e(user.name)}</h2><p>Your assistant is ready. Start a test conversation and watch orders appear here.</p><button id="start" class="secondary">Open bot playground →</button></div>
+      `<div class="hero"><h2>Welcome, ${e(user.name)}</h2><p>${botSettings?.bot_enabled === false ? 'Your assistant is paused: turn bot replies on when you want it to answer customers again.' : 'Your assistant is ready. Start a test conversation and watch orders appear here.'}</p><button id="start" class="secondary">Open bot playground →</button></div>
       <div class="grid">${metric('Confirmed order value', money(confirmed.reduce((sum, o) => sum + o.total_minor, 0)))}${metric('Pending orders', pending.length)}${metric('Conversations', conversations.length)}${metric('Product variants', products.length)}</div>
       <div class="two"><div class="card"><h2>Order distribution</h2>${['pending_seller_confirmation', 'confirmed', 'rejected'].map(s => { const n = orders.filter(o => o.status === s).length; return `<p>${e(s.replaceAll('_', ' '))} · ${n}</p><progress max="${Math.max(1, orders.length)}" value="${n}"></progress>`; }).join('')}</div>
       <div class="card"><h2>Inventory health</h2>${products.map(p => `<p>${e(p.name)} · ${e(p.variant)} <strong>${p.stock}</strong></p><progress max="${Math.max(1, ...products.map(x => x.stock))}" value="${p.stock}"></progress>`).join('') || 'Add your first product.'}</div></div>`);
@@ -794,7 +804,7 @@ async function say(text) {
   try {
     const r = await api('/portal/chat', { text, message_id: crypto.randomUUID() });
     chat.push({ role: 'customer', text });
-    chat.push({ role: 'bot', text: r.reply || 'Human handoff active; no automated reply.', products: r.products || [] });
+    chat.push({ role: 'bot', text: r.reply || (r.paused ? 'No reply: bot replies are turned off (AI settings).' : 'Human handoff active; no automated reply.'), products: r.products || [] });
     await load();
   } catch (err) { toast(err.message); }
 }
@@ -804,7 +814,12 @@ async function thread(id) {
     const r = await api('/api/conversations/' + id + '/messages');
     const c = conversations.find(x => x.id === id);
     $('#thread').innerHTML = `<h2>Conversation ${short(id)}</h2><div class="chat">${r.messages.map(m => `<div class="bubble ${m.role === 'customer' ? 'customer' : ''}"><small>${e(m.role)}</small><br>${e(m.text)}</div>`).join('')}</div>
-      ${c.human ? '<form class="compose" id="reply"><input name="text" required placeholder="Local seller reply" aria-label="Seller reply"><button>Send</button></form><button id="resume">Resume bot</button>' : '<p>Bot active. The customer can request /human.</p>'}`;
+      ${c.human ? '<form class="compose" id="reply"><input name="text" required placeholder="Local seller reply" aria-label="Seller reply"><button>Send</button></form><button id="resume">Resume bot</button>'
+        : `<div class="row"><p>${botSettings?.bot_enabled === false ? 'Bot replies are off for the whole shop.' : 'Bot active. The customer can request /human.'}</p><button class="secondary" id="takeover">Take over this chat</button></div>`}`;
+    if (!c.human) $('#takeover').onclick = async () => {
+      try { await api('/api/conversations/' + id + '/takeover', {}); toast('You took over this chat. The bot is quiet here until you press Resume bot.'); await load(); thread(id); }
+      catch (err) { toast(err.message); }
+    };
     if (c.human) {
       $('#reply').onsubmit = async ev => { ev.preventDefault(); try { await api('/api/conversations/' + id + '/reply', { text: new FormData(ev.target).get('text') }); thread(id); } catch (err) { toast(err.message); } };
       $('#resume').onclick = async () => { await api('/api/conversations/' + id + '/resume', {}); await load(); thread(id); };
@@ -1021,8 +1036,14 @@ async function offersPage() {
 async function aiSettingsPage() {
   const ai = await api('/portal/ai');
   const sub = subscription.subscription;
-  shell(heading('AI settings', 'Let the AI moderator chat with customers, suggest products and take orders.') +
-    `<div class="card"><div class="row"><h2>AI moderator</h2>${status(ai.ai_ready ? (ai.ai_moderator ? 'on' : 'off') : 'not_set_up')}</div>
+  botSettings = ai;
+  shell(heading('AI settings', 'Turn the bot on or off, and let the AI moderator chat with customers, suggest products and take orders.') +
+    `<div class="card"><div class="row"><h2>Bot replies</h2>${status(ai.bot_enabled ? 'on' : 'off')}</div>
+      <p>${ai.bot_enabled ? 'The bot answers your customers automatically: with AI when the AI moderator is on, otherwise with your rule-based replies.'
+        : 'The bot is off. No automatic replies are sent (neither AI nor rule-based). Customers\' messages still arrive in Live inbox, and you answer them yourself, for example from your Facebook Page inbox.'}</p>
+      <button id="bottoggle" class="${ai.bot_enabled ? 'danger' : ''}">${ai.bot_enabled ? 'Turn off all bot replies' : 'Turn bot replies on'}</button>
+      <p class="muted small">To answer just one customer yourself, open the chat in Live inbox and press "Take over".</p></div>
+    <div class="card"><div class="row"><h2>AI moderator</h2>${status(ai.ai_ready ? (ai.ai_moderator ? 'on' : 'off') : 'not_set_up')}</div>
       <form id="aiform">
         <label class="inline"><input type="checkbox" name="ai_moderator" ${ai.ai_moderator ? 'checked' : ''}> Let AI answer customers in their own words and take orders</label>
         <label for="ai-notes">Notes for the AI (optional): tone and shop policies</label>
@@ -1041,6 +1062,7 @@ async function aiSettingsPage() {
       <li>Bargaining, complaints and changes to a sent order are passed to you. Every order still waits for your approval in Orders.</li>
       <li>Customers' phone numbers and emails are hidden from the AI service.</li></ul>
       <p class="muted">Try it in Channels → Test Messenger, or in the Bot playground.</p></div>`);
+  $('#bottoggle').onclick = () => setBotEnabled(!ai.bot_enabled).then(() => { if (page === 'AI settings') aiSettingsPage(); });
   $('#aiform').onsubmit = async ev => {
     ev.preventDefault();
     const f = new FormData(ev.target);

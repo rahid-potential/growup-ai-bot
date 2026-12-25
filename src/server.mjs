@@ -120,7 +120,9 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
       // Commands (/buy, /confirm ...), the step-by-step checkout and seller handoff stay rule-based.
       const providers = await aiProviders();
       const settings = await store.botSettings(tenantId);
-      if (providers.length && settings.ai_moderator && (initial.state?.stage || 'browse') === 'browse' && !String(text).trim().startsWith('/') &&
+      // The seller turned automatic replies off: messages are kept for the seller, nothing is answered.
+      const paused = !settings.bot_enabled;
+      if (!paused && providers.length && settings.ai_moderator && (initial.state?.stage || 'browse') === 'browse' && !String(text).trim().startsWith('/') &&
           activeAi < 5 && (await store.subscription(tenantId)).ai_remaining > 0) {
         moderatorTried = true;
         try {
@@ -137,7 +139,7 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
       }
       // Older single-answer AI for product questions, when the moderator is off.
       // Each plan has a monthly AI-reply quota; when it is used up, catalogue rules answer instead.
-      if (!moderatorTried && aiReady && needsAi(text, initial.state, rules, await store.listProducts(tenantId)) && activeAi < 5 && (await store.subscription(tenantId)).ai_remaining > 0) {
+      if (!paused && !moderatorTried && aiReady && needsAi(text, initial.state, rules, await store.listProducts(tenantId)) && activeAi < 5 && (await store.subscription(tenantId)).ai_remaining > 0) {
         try {
           aiLimit(tenantId);
           activeAi++;
@@ -158,8 +160,8 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
         const catalogue = await store.listProducts(tenantId);
         // The moderator's draft is used only if no other message changed the conversation meanwhile.
         const useModerator = moderated && JSON.stringify(state) === JSON.stringify(initial.state);
-        let result = useModerator
-          ? { reply: moderated.reply, state: moderated.state, action: moderated.action }
+        let result = paused ? { reply: null, state }
+          : useModerator ? { reply: moderated.reply, state: moderated.state, action: moderated.action }
           : advanceConversation({ text, state, products: catalogue,
             tenant: await store.tenant(tenantId), orders: await store.customerOrders(tenantId, conversationId), intent,
             replies: await store.botReplies(tenantId), rules: await store.botRules(tenantId), offers: await store.listOffers(tenantId) });
@@ -191,7 +193,7 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
           sku: p.sku, name: p.name, variant: p.variant, price_minor: p.price_minor, in_stock: p.stock > 0 && isAvailable(p),
           has_image: p.has_image, image_version: p.image_version,
         })) : [];
-        const response = { reply: result.reply, state: result.state.stage, handoff: result.state.stage === 'human',
+        const response = { reply: result.reply, state: result.state.stage, handoff: result.state.stage === 'human', ...(paused ? { paused: true } : {}),
           ...(orderId ? { order_id: orderId } : {}), ...(shown.length ? { products: shown } : {}) };
         await store.saveEvent(tenantId, conversationId, messageId, bodyHash, response);
         return response;
@@ -417,7 +419,7 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
           await json(req, []);
           return send(res, 200, { order: await store.decideOrder(owner.id, decision[1], decision[2]) });
         }
-        const conversationAction = /^\/api\/conversations\/([a-f0-9-]{36})\/(messages|resume|reply|revoke)$/.exec(url.pathname);
+        const conversationAction = /^\/api\/conversations\/([a-f0-9-]{36})\/(messages|resume|reply|revoke|takeover)$/.exec(url.pathname);
         if (conversationAction) {
           const [, id, action] = conversationAction;
           await store.conversation(owner.id, id); // Authorization before any read or write.
@@ -432,6 +434,19 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
               await store.audit(owner.id, 'bot_resumed', id);
             }));
             return send(res, 200, { status: 'resumed' });
+          }
+          if (action === 'takeover' && req.method === 'POST') {
+            // The seller answers this chat themselves; the bot stays quiet here until "Resume bot".
+            await json(req, []);
+            await serial(id, () => store.transaction(async () => {
+              await store.db.lock(`conversation:${id}`);
+              const current = await store.conversation(owner.id, id);
+              if (current.state.stage === 'human') return;
+              await store.saveState(owner.id, id, { stage: 'human', language: current.state.language });
+              await store.addMessage(owner.id, id, 'seller', 'The seller took over this chat. The automated bot is paused here.');
+              await store.audit(owner.id, 'seller_took_over', id);
+            }));
+            return send(res, 200, { status: 'taken_over' });
           }
           if (action === 'revoke' && req.method === 'POST') {
             await json(req, []); await store.revokeConversation(owner.id, id);

@@ -310,7 +310,7 @@ test('admin AI providers: keys are write-only and encrypted; sellers control the
   const mine = (await f.call('/portal/ai', { cookie: seller })).json;
   assert.deepEqual([mine.ai_moderator, mine.ai_ready, mine.providers], [true, true, ['ChatGPT (OpenAI)']]);
   const updated = await f.call('/portal/ai', { cookie: seller, body: { ai_moderator: false, instructions: 'Banglish e bhodro vabe kotha bolben.' } });
-  assert.deepEqual(updated.json, { ai_moderator: false, instructions: 'Banglish e bhodro vabe kotha bolben.' });
+  assert.deepEqual(updated.json, { bot_enabled: true, ai_moderator: false, instructions: 'Banglish e bhodro vabe kotha bolben.' });
   assert.equal((await f.call('/portal/ai', { cookie: seller, body: { instructions: 'x'.repeat(1001) } })).status, 400);
 
   assert.equal((await f.call('/admin/ai/openai', { cookie: admin, method: 'DELETE' })).status, 200);
@@ -511,4 +511,38 @@ test('seller offers: only the seller manages them; orders get the offer and the 
   assert.equal((await store.createOrderRequest(tenantId, conversationId, { ...forged, discount_minor: 0 })).discount_minor, 0);
   assert.equal((await f.call(`/portal/offers/${id}`, { cookie: seller, method: 'DELETE' })).status, 200);
   assert.equal((await f.call('/portal/offers', { cookie: seller })).json.offers.length, 1);
+});
+
+test('bot replies switch: off means no automatic reply for the whole shop; sellers can take over one chat', async (t) => {
+  const f = await portalFixture(t);
+  const seller = (await f.call('/auth/register', { body: { name: 'Switch Shop', email: 'switch@shop.example', password: 'seller-password-1' } })).cookie;
+  const other = (await f.call('/auth/register', { body: { name: 'Other Switch', email: 'other-switch@shop.example', password: 'seller-password-1' } })).cookie;
+  assert.equal((await f.call('/portal/ai', { cookie: seller })).json.bot_enabled, true, 'on by default');
+  assert.equal((await f.call('/portal/ai', { cookie: seller, body: { bot_enabled: 'no' } })).status, 400);
+
+  assert.equal((await f.call('/portal/ai', { cookie: seller, body: { bot_enabled: false } })).json.bot_enabled, false);
+  assert.equal((await f.call('/portal/ai', { cookie: other })).json.bot_enabled, true, 'only this shop is off');
+  let r = await f.call('/portal/messenger/test', { cookie: seller, body: { text: 'hi' } });
+  assert.equal(r.status, 200); assert.equal(r.json.reply, null);
+  const sender = r.json.sender_id;
+  assert.ok((await f.call('/portal/messenger/test', { cookie: other, body: { text: 'hi' } })).json.reply, 'the other shop still answers');
+  // The message is kept for the seller.
+  const [conversation] = (await f.call('/api/conversations', { cookie: seller })).json.conversations;
+  const messages = (await f.call(`/api/conversations/${conversation.id}/messages`, { cookie: seller })).json.messages;
+  assert.deepEqual(messages.map(m => [m.role, m.text]), [['customer', 'hi']]);
+  // Settings saved elsewhere keep the switch as it is.
+  assert.equal((await f.call('/portal/ai', { cookie: seller, body: { instructions: 'Be polite.' } })).json.bot_enabled, false);
+
+  assert.equal((await f.call('/portal/ai', { cookie: seller, body: { bot_enabled: true } })).json.bot_enabled, true);
+  r = await f.call('/portal/messenger/test', { cookie: seller, body: { text: 'hi', sender_id: sender } });
+  assert.ok(r.json.reply, 'answers again once turned on');
+
+  // Take over one chat: the bot is quiet there, other chats still get replies, Resume bot gives it back.
+  assert.equal((await f.call(`/api/conversations/${conversation.id}/takeover`, { cookie: other, body: {} })).status, 404, 'not another shop\'s chat');
+  assert.equal((await f.call(`/api/conversations/${conversation.id}/takeover`, { cookie: seller, body: {} })).json.status, 'taken_over');
+  r = await f.call('/portal/messenger/test', { cookie: seller, body: { text: '/catalog', sender_id: sender } });
+  assert.equal(r.json.reply, null, 'quiet in the chat the seller took over');
+  assert.ok((await f.call('/portal/messenger/test', { cookie: seller, body: { text: 'hi' } })).json.reply, 'a different customer still gets the bot');
+  assert.equal((await f.call(`/api/conversations/${conversation.id}/resume`, { cookie: seller, body: {} })).json.status, 'resumed');
+  assert.ok((await f.call('/portal/messenger/test', { cookie: seller, body: { text: 'hi', sender_id: sender } })).json.reply);
 });
