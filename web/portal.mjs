@@ -9,9 +9,10 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { createApp } from '../src/server.mjs';
 import { databaseConfig, isProduction, messengerConfig } from '../src/config.mjs';
-import { createVault, hash, readBody, createLimiter } from '../src/security.mjs';
+import { createVault, hash, readBody, createLimiter, cleanText, objectKeys } from '../src/security.mjs';
 import { facebookLoginUrl, pagesFromLoginCode, setPageSubscription } from '../src/messenger.mjs';
 import { callModel, PROVIDERS } from '../src/ai-providers.mjs';
+import { isLegalPage, legalPage, supportEmail } from './legal.mjs';
 import { TOOLS } from '../src/agent.mjs';
 import { seedDemoShop } from '../src/demo.mjs';
 import { MAX_IMAGE_REQUEST_BYTES } from '../src/images.mjs';
@@ -110,6 +111,9 @@ export async function createPortal(env = process.env, { database, mailer, graphF
   const resetEmailLimit = createLimiter(5, 60 * 60 * 1000); // codes per email per hour (per server instance)
 
   const loginLimit = createLimiter(25);                       // per client IP per minute
+  const inquiryLimit = createLimiter(10, 60 * 60 * 1000);     // contact-form requests per client IP per hour
+  /** The public support address: the admin's setting, else SUPPORT_EMAIL. */
+  const contactEmail = async () => supportEmail({ SUPPORT_EMAIL: await store.platformSetting('support_email') }) || supportEmail(env);
   const accountLimit = createLimiter(10, 15 * 60 * 1000);     // per email per 15 minutes
   const randomHex = () => randomBytes(32).toString('hex');
   const newPassword = () => randomBytes(12).toString('base64url');
@@ -289,6 +293,45 @@ export async function createPortal(env = process.env, { database, mailer, graphF
       if (!removed) fail(404, 'This seller has no connected Page');
       await unsubscribe(removed);
       return send(res, 200, { status: 'disconnected' });
+    }
+    if (path === '/admin/settings' && method === 'GET') {
+      return send(res, 200, { support_email: await store.platformSetting('support_email'), env_support_email: supportEmail(env) || '', email_ready: Boolean(sendMail) });
+    }
+    if (path === '/admin/settings' && method === 'POST') {
+      objectKeys(body, ['support_email']);
+      return send(res, 200, await store.setSupportEmail(body.support_email));
+    }
+    if (path === '/admin/inquiries' && method === 'GET') {
+      const status = url.searchParams.get('status') || null;
+      return send(res, 200, { inquiries: await store.listInquiries({ status }), counts: await store.inquiryCounts(), email_ready: Boolean(sendMail) });
+    }
+    const inquiryRoute = /^\/admin\/inquiries\/([a-f0-9-]{36})(?:\/(reply|status))?$/.exec(path);
+    if (inquiryRoute) {
+      const [, id, action] = inquiryRoute;
+      if (!action && method === 'GET') return send(res, 200, { inquiry: await store.inquiry(id) });
+      if (!action && method === 'DELETE') return send(res, 200, await store.deleteInquiry(id));
+      if (action === 'status' && method === 'POST') return send(res, 200, { inquiry: await store.setInquiryStatus(id, String(body.status || '')) });
+      if (action === 'reply' && method === 'POST') {
+        objectKeys(body, ['message']);
+        const reply = cleanText(String(body.message ?? ''), 'reply', 2, 4000);
+        if (!sendMail) fail(503, 'Email is not set up yet (SMTP_USER and SMTP_PASS).');
+        const inquiry = await store.inquiry(id);
+        const support = await contactEmail();
+        const quoted = inquiry.message.split('\n').map(line => `> ${line}`).join('\n');
+        try {
+          await sendMail({
+            to: inquiry.email,
+            ...(support ? { replyTo: support } : {}),
+            subject: 'Re: Your message to GrowUp AI',
+            text: `Hello ${inquiry.name},\n\n${reply}\n\nGrowUp AI${support ? `\n${support}` : ''}\n\n` +
+              `Your message (${new Date(inquiry.created_at).toUTCString()}):\n${quoted}\n`,
+          });
+        } catch (error) {
+          console.error(`Inquiry reply email failed: ${error?.message}`);
+          fail(503, 'The email could not be sent right now. Please try again in a few minutes.');
+        }
+        return send(res, 200, { inquiry: await store.addInquiryReply(id, reply) });
+      }
     }
     if (path === '/admin/plans' && method === 'GET') return send(res, 200, { plans: await store.listPlansAdmin() });
     if (path === '/admin/plans' && method === 'POST') return send(res, 201, { plan: await store.createPlan(body) });
@@ -650,6 +693,11 @@ export async function createPortal(env = process.env, { database, mailer, graphF
       const expectedOrigin = production ? publicOrigin : `http://${req.headers.host}`;
       if (method !== 'GET' && req.headers.origin !== expectedOrigin) fail(403, 'Invalid origin');
 
+      if (method === 'GET' && isLegalPage(path)) {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.end(legalPage(path, { email: await contactEmail() }));
+      }
+      if (path === '/public/contact' && method === 'GET') return send(res, 200, { support_email: await contactEmail() });
       if (ASSETS[path] && method === 'GET') {
         res.setHeader('Content-Type', ASSETS[path].type);
         return res.end(ASSETS[path].body);
@@ -674,6 +722,14 @@ export async function createPortal(env = process.env, { database, mailer, graphF
       if (path.startsWith('/auth/forgot')) {
         if (method !== 'POST') fail(405, 'Method not allowed');
         return await handleForgot(req, res, path, body);
+      }
+      if (path === '/public/inquiry') {
+        if (method !== 'POST') fail(405, 'Method not allowed');
+        inquiryLimit(clientIp(req));
+        // A hidden field people never see: bots that fill it get the same answer, and nothing is saved.
+        const { website, ...fields } = body;
+        if (!website) await store.createInquiry(fields);
+        return send(res, 201, { status: 'received' });
       }
       const a = await account(req);
       if (!a) fail(401, 'Sign in required');

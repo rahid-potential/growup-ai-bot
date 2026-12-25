@@ -31,7 +31,14 @@ async function portalFixture(t, { extraEnv = {}, graphFetch, aiFetch } = {}) {
     req.on('error', reject); if (data) req.write(data); req.end();
   });
   const login = (email, password) => call('/auth/login', { body: { email, password } });
-  return { call, login, mail, portal, adminEmail: env.ADMIN_EMAIL, adminPassword };
+  // Plain GET for HTML pages, with the same Host header the portal expects.
+  const page = path => new Promise((resolve, reject) => {
+    request({ host: '127.0.0.1', port, path, headers: { Host: HOST } }, res => {
+      let text = ''; res.on('data', d => { text += d; });
+      res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'], text }));
+    }).on('error', reject).end();
+  });
+  return { call, page, login, mail, portal, adminEmail: env.ADMIN_EMAIL, adminPassword };
 }
 
 test('signed-in users change their own password; other sessions are signed out', async (t) => {
@@ -330,4 +337,68 @@ test('admin plans page: only the admin edits plans; sellers and visitors see the
   assert.equal((await f.call('/public/plans')).json.plans.length, 4);
   assert.equal((await f.call('/admin/plans/starter/settings', { cookie: admin, body: { archived: true } })).status, 200);
   assert.equal((await f.call('/public/plans')).json.plans.length, 3);
+});
+
+test('public legal pages: Privacy Policy, Terms and Data Deletion are served without signing in', async (t) => {
+  const f = await portalFixture(t);
+  for (const [path, heading] of [['/privacy', 'Privacy Policy'], ['/terms', 'Terms of Service'], ['/data-deletion', 'Data Deletion']]) {
+    const res = await f.page(path);
+    assert.equal(res.status, 200, path);
+    assert.match(res.type, /text\/html/);
+    const html = res.text;
+    assert.ok(html.includes(`<h1>${heading}</h1>`), path);
+    assert.ok(html.includes('/privacy') && html.includes('/data-deletion'), 'links to each other');
+  }
+  assert.ok((await f.page('/data-deletion')).text.includes('Disconnect'));
+  const { legalPage, supportEmail } = await import('../web/legal.mjs');
+  assert.equal(supportEmail({ SUPPORT_EMAIL: 'help@growup.example' }), 'help@growup.example');
+  assert.equal(supportEmail({ SUPPORT_EMAIL: '<script>@x.com' }), null);
+  assert.ok(legalPage('/privacy', { email: 'help@growup.example' }).includes('mailto:help@growup.example'));
+  assert.equal(legalPage('/privacy', {}).includes('mailto:'), false, 'no address until one is set');
+  assert.equal(legalPage('/admin', {}), null);
+});
+
+test('website inquiries: visitors send a message, it is stored encrypted, the admin replies by email', async (t) => {
+  const f = await portalFixture(t);
+  const admin = (await f.login(f.adminEmail, f.adminPassword)).cookie;
+  const seller = (await f.call('/auth/register', { body: { name: 'Inq Shop', email: 'inq@shop.example', password: 'seller-password-1' } })).cookie;
+  const good = { name: 'Karim Ahmed', email: 'karim@customer.example', message: 'Do you support Instagram pages?' };
+  for (const bad of [{ ...good, email: 'not-an-email' }, { ...good, email: 'a@b.com\nBcc: x@y.com' }, { ...good, message: 'short' }, { ...good, name: '' }, { ...good, extra: 1 }]) {
+    assert.equal((await f.call('/public/inquiry', { body: bad })).status, 400, JSON.stringify(bad));
+  }
+  assert.equal((await f.call('/public/inquiry', { body: { ...good, website: 'http://spam.example' } })).status, 201, 'bots get the same answer');
+  assert.equal((await f.call('/public/inquiry', { body: good })).status, 201);
+
+  const raw = await f.portal.core.store.db.one('SELECT * FROM inquiries');
+  assert.equal(JSON.stringify(raw).includes('karim@customer.example'), false, 'stored encrypted');
+  assert.equal((await f.call('/admin/inquiries', { cookie: seller })).status, 404, 'sellers cannot see inquiries');
+  assert.equal((await f.call('/admin/inquiries')).status, 401);
+  const list = await f.call('/admin/inquiries?status=new', { cookie: admin });
+  assert.equal(list.json.inquiries.length, 1, 'the honeypot message was not saved');
+  const id = list.json.inquiries[0].id;
+  assert.deepEqual([list.json.inquiries[0].name, list.json.counts.new], ['Karim Ahmed', 1]);
+
+  // Support email: admin setting, used on the legal pages, contact section and as reply-to.
+  assert.equal((await f.call('/admin/settings', { cookie: admin, body: { support_email: 'nope' } })).status, 400);
+  assert.equal((await f.call('/admin/settings', { cookie: seller, body: { support_email: 'x@y.com' } })).status, 404);
+  assert.equal((await f.call('/admin/settings', { cookie: admin, body: { support_email: 'help@growup.example' } })).status, 200);
+  assert.equal((await f.call('/public/contact')).json.support_email, 'help@growup.example');
+  assert.ok((await f.page('/privacy')).text.includes('mailto:help@growup.example'));
+
+  const sent = f.mail.length;
+  const reply = await f.call(`/admin/inquiries/${id}/reply`, { cookie: admin, body: { message: 'Not yet, Instagram is coming soon.' } });
+  assert.equal(reply.status, 200, JSON.stringify(reply.json));
+  const email = f.mail.at(-1);
+  assert.equal(f.mail.length, sent + 1);
+  assert.deepEqual([email.to, email.replyTo, email.subject], ['karim@customer.example', 'help@growup.example', 'Re: Your message to GrowUp AI']);
+  assert.ok(email.text.includes('Not yet, Instagram is coming soon.') && email.text.includes('> Do you support Instagram pages?'));
+  assert.deepEqual([reply.json.inquiry.status, reply.json.inquiry.replies.length], ['replied', 1]);
+  assert.equal((await f.call(`/admin/inquiries/${id}/status`, { cookie: admin, body: { status: 'closed' } })).json.inquiry.status, 'closed');
+  assert.equal((await f.call(`/admin/inquiries/${id}`, { cookie: admin, method: 'DELETE' })).status, 200);
+  assert.equal((await f.call(`/admin/inquiries/${id}`, { cookie: admin })).status, 404);
+
+  // Too many messages from one address are refused.
+  let limited = false;
+  for (let i = 0; i < 8 && !limited; i++) limited = (await f.call('/public/inquiry', { body: good })).status === 429;
+  assert.ok(limited, 'rate limited');
 });

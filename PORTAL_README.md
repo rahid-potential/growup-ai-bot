@@ -56,7 +56,14 @@ How it is kept safe:
 
 **Test Messenger (no Facebook needed):** on the Channels page, write as a customer. The message goes through the same Messenger pipeline (webhook format, inbox, bot, reply) and the reply shows in the chat and under Recent activity with a `test` label. Test replies are never sent to Facebook.
 
+**Privacy Policy, Terms and Data Deletion pages:** `/privacy`, `/terms` and `/data-deletion` are public pages linked from the landing page footer. The contact address comes from Admin → **Settings → Support email** (or, if that is empty, the `SUPPORT_EMAIL` server setting). Use these URLs in the Meta app (App settings → Basic). Deletion requests by email must be handled within 30 days, as the pages promise.
+
 Facebook requires its own approval before people outside the Meta app's roles can connect: until App Review (`pages_messaging`, `pages_manage_metadata`, `pages_show_list`) and Business Verification are done, only accounts added as app admins/developers/testers can connect. See `docs/MESSENGER.md`.
+
+## Website inquiries
+The landing page has a **Contact** section (name, email, message). Messages arrive in Admin → **Inquiries** (New / Replied / Closed); the Overview shows how many are new. The admin writes a reply and it is emailed to the sender through the same Gmail SMTP settings as password reset (`SMTP_USER`, `SMTP_PASS`), with the support email as the reply-to address. A reply is saved only after the email was sent.
+
+Inquiries are stored encrypted. Spam limits: 10 requests per hour from one address, a hidden field that only bots fill in (they get the same answer, nothing is saved), length limits, and no more than 1,000 unanswered messages at a time.
 
 ## Admin console
 Sign in with the admin account from `data/portal-login.txt`.

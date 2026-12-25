@@ -269,12 +269,46 @@ td.actions button:last-child { margin-right: 0 }
 
 /* Channels: Facebook Page connection */
 .pagechoice { display: flex; gap: 8px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px }
-.steps, .safety { padding-left: 20px; line-height: 1.7 }
+.safety { padding-left: 20px; line-height: 1.7 }
 .pill-connected, .pill-ready { background: var(--brand-soft); color: #08694f }
 .pill-test_mode { background: #fff4d6; color: #7a5600 }
 .pill-not_connected, .pill-not_set_up, .pill-disconnected { background: #eef0ef; color: #5f7369 }
 .pill-test { background: #e8eefc; color: #2b4a9b }
-#testchat { height: 300px }
+
+.chgrid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; align-items: start; margin-top: 24px }
+.chhead { display: flex; align-items: center; gap: 12px; margin-bottom: 14px }
+.chhead h2 { margin: 0; flex: 1; min-width: 0 }
+.chhead .pill, .chhead button { flex: 0 0 auto }
+.chicon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; background: var(--brand-soft); color: var(--brand) }
+.channels button { min-height: 44px; padding: 9px 18px; border-radius: 10px; border: 1px solid transparent; font-weight: 600; transition: background .15s, border-color .15s }
+.channels button:hover:not(:disabled) { filter: none; background: #066a52 }
+.channels button.secondary { background: #fff; color: var(--ink); border-color: #c9d5cf }
+.channels button.secondary:hover:not(:disabled) { background: #f1f6f3; border-color: #9fb8ac }
+.channels button.danger { background: #fff; color: var(--danger-ink); border-color: #ecc4c1 }
+.channels button.danger:hover:not(:disabled) { background: var(--danger-bg); border-color: #dd9c98 }
+.channels button.compact { min-height: 36px; padding: 5px 13px; font-size: 13px }
+.chactions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px }
+.chnote { margin: 12px 0 0 }
+.chsteps { list-style: none; counter-reset: step; padding: 0; margin: 18px 0 0; display: grid; gap: 12px }
+.chsteps li { counter-increment: step; display: flex; align-items: center; gap: 12px }
+.chsteps li::before { content: counter(step); flex: 0 0 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; background: var(--brand-soft); color: #08694f; font-size: 13px; font-weight: 700 }
+.chsafety { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; font-size: 14px; color: #3f544b }
+.chsafety li { position: relative; padding-left: 26px }
+.chsafety li::before { content: "✓"; position: absolute; left: 0; color: var(--brand); font-weight: 800 }
+.channels .pagechoice { padding: 14px; margin: 0 0 10px; cursor: pointer }
+.channels .pagechoice:hover { border-color: #9fb8ac }
+.channels .pagechoice:has(input:checked) { border-color: var(--brand); background: #f3faf7 }
+.pagechoice input { accent-color: var(--brand) }
+.pagechoice small { margin-left: auto }
+#testchat { height: 380px }
+#testchat .empty { margin: auto }
+#eventslist .tablewrap + .tablewrap { margin-top: 20px }
+@media (max-width: 1100px) { .chgrid { grid-template-columns: minmax(0, 1fr); gap: 0 } }
+@media (max-width: 640px) {
+  .chactions button { flex: 1 1 100% }
+  .chhead { flex-wrap: wrap }
+  #testchat { height: 320px }
+}
 .pill-on { background: var(--brand-soft); color: #08694f }
 .pill-off { background: #eef0ef; color: #5f7369 }
 .aiprovider .formgrid { margin: 10px 0 }
@@ -282,3 +316,27 @@ td.actions button:last-child { margin-right: 0 }
 .plan .nextchange { margin: -4px 0 12px; font-size: 13px; color: #8a5a00; background: #fff7e6; border-radius: 8px; padding: 6px 8px }
 .scheduled { margin-bottom: 6px }
 td.wrapcell { white-space: normal; min-width: 170px; max-width: 260px }
+
+/* Public legal pages (Privacy Policy, Terms, Data Deletion) */
+.legalpage { background: #fff }
+.legalhead { padding: 18px 5vw; border-bottom: 1px solid var(--line) }
+.legallogo { font-weight: 800; font-size: 22px; color: var(--ink, #15302a); text-decoration: none }
+.legallogo b { color: var(--brand) }
+.legal { max-width: 760px; margin: 0 auto; padding: 34px 5vw 50px; line-height: 1.65 }
+.legal h1 { font-size: 34px; margin-bottom: 4px }
+.legal h2 { font-size: 21px; margin: 30px 0 8px }
+.legal ul, .legal ol { padding-left: 22px }
+.legal li { margin: 6px 0 }
+.legalsummary { background: #eef8f4; border: 1px solid #cfe9df; border-radius: 12px; padding: 14px 16px; margin: 18px 0 8px }
+.footer a { color: inherit }
+
+/* Contact form (landing) and admin inquiries */
+.contactform { max-width: 720px; margin: 24px auto 0; display: grid; gap: 12px }
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden }
+.inquiry .inqmsg, .inquiry .inqreply div { white-space: pre-wrap; line-height: 1.6 }
+.inquiry .inqmsg { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin: 10px 0 14px }
+.inquiry .inqreply { border-left: 3px solid var(--brand); padding: 6px 0 6px 14px; margin: 10px 0 }
+.inquiry textarea { width: 100% }
+.pill-new { background: #fff3d1; color: #8a5a00 }
+.pill-replied { background: #dcf5ea; color: #087f62 }
+.pill-closed { background: #eef1f0; color: #5a6e65 }

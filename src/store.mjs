@@ -8,10 +8,10 @@ import { PROVIDERS, normalizeModel, validModel } from './ai-providers.mjs';
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
   'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
   'portal_simulator', 'bot_replies', 'bot_rules', 'payment_methods', 'password_resets',
-  'messenger_pages', 'messenger_connects', 'ai_providers', 'bot_settings', 'plans', 'plan_versions'];
+  'messenger_pages', 'messenger_connects', 'ai_providers', 'bot_settings', 'plans', 'plan_versions', 'inquiries'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '9';
+const SCHEMA_VERSION = '10';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -168,6 +168,12 @@ const SCHEMA_SQL = `
   ALTER TABLE payments ADD COLUMN IF NOT EXISTS days INTEGER;
   -- v9: the provider list is checked in code (Groq added), not by a fixed database list.
   ALTER TABLE ai_providers DROP CONSTRAINT IF EXISTS ai_providers_provider_check;
+  -- v10: messages from the website contact form; the admin replies by email. Personal details are encrypted.
+  CREATE TABLE IF NOT EXISTS inquiries (
+    id TEXT PRIMARY KEY, name_enc TEXT NOT NULL, email_enc TEXT NOT NULL, message_enc TEXT NOT NULL, replies_enc TEXT,
+    status TEXT NOT NULL CHECK(status IN ('new','replied','closed')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS inquiries_status ON inquiries(status,created_at);
   CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
   CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
   CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(tenant_id,created_at);
@@ -186,6 +192,9 @@ const LOCKDOWN_SQL = `
 `;
 
 const isUniqueViolation = error => error?.code === '23505';
+/** An ordinary email address (no spaces, quotes or angle brackets, so it is safe in mail headers). */
+export const validEmail = email => typeof email === 'string' && email.length <= 254 &&
+  /^[^\s@<>"'(),;:\\[\]]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,}$/.test(email);
 
 /** Adds the starter keyword replies to a shop; the first is listed first (newest). */
 async function seedDefaultRules(db, tenantId) {
@@ -691,6 +700,68 @@ export async function createStore(database = {}, dataKey) {
       const { sender_enc, ...rest } = row;
       return { ...rest, sender: vault.open(sender_enc, `payment:${row.tenant_id}:${row.id}`) };
     },
+    // ---- Platform settings the admin edits (kept in metadata under "setting:") ----
+    async platformSetting(key) {
+      return (await db.one('SELECT value FROM metadata WHERE key=?', [`setting:${key}`]))?.value ?? '';
+    },
+    async setSupportEmail(value) {
+      const email = String(value ?? '').trim();
+      if (email && !validEmail(email)) throw new AppError(400, 'Enter a valid email address');
+      await db.run(`INSERT INTO metadata(key,value) VALUES('setting:support_email',?)
+        ON CONFLICT (key) DO UPDATE SET value=excluded.value`, [email]);
+      return { support_email: email };
+    },
+
+    // ---- Website inquiries (contact form) ----
+    async createInquiry(input) {
+      objectKeys(input, ['name', 'email', 'message']);
+      const name = cleanText(String(input.name ?? ''), 'name', 2, 80);
+      const email = String(input.email ?? '').trim();
+      if (!validEmail(email)) throw new AppError(400, 'Enter a valid email address');
+      const message = cleanText(String(input.message ?? ''), 'message', 10, 2000);
+      // A flood of unanswered messages is refused rather than filling the database.
+      if (Number((await db.one("SELECT COUNT(*) AS n FROM inquiries WHERE status='new'")).n) >= 1000) {
+        throw new AppError(503, 'We cannot take new messages right now. Please try again later.');
+      }
+      const id = randomUUID(), now = at();
+      const seal = (value, field) => vault.seal(value, `inquiry:${id}:${field}`);
+      await db.run(`INSERT INTO inquiries(id,name_enc,email_enc,message_enc,replies_enc,status,created_at,updated_at)
+        VALUES(?,?,?,?,NULL,'new',?,?)`, [id, seal(name, 'name'), seal(email, 'email'), seal(message, 'message'), now, now]);
+      return { id };
+    },
+    async inquiry(id) {
+      const row = await db.one('SELECT * FROM inquiries WHERE id=?', [id]);
+      if (!row) throw new AppError(404, 'Inquiry not found');
+      const open = field => vault.open(row[`${field}_enc`], `inquiry:${row.id}:${field}`);
+      return { id: row.id, name: open('name'), email: open('email'), message: open('message'),
+        replies: row.replies_enc ? JSON.parse(open('replies')) : [], status: row.status, created_at: row.created_at, updated_at: row.updated_at };
+    },
+    async listInquiries({ status = null } = {}) {
+      if (status && !['new', 'replied', 'closed'].includes(status)) throw new AppError(400, 'Invalid status');
+      const rows = await db.all(`SELECT id FROM inquiries ${status ? 'WHERE status=?' : ''} ORDER BY created_at DESC LIMIT 200`, status ? [status] : []);
+      return Promise.all(rows.map(r => api.inquiry(r.id)));
+    },
+    inquiryCounts: async () => Object.fromEntries((await db.all('SELECT status, COUNT(*) AS n FROM inquiries GROUP BY status')).map(r => [r.status, Number(r.n)])),
+    /** Records a reply that has been emailed to the sender. */
+    async addInquiryReply(id, text) {
+      return db.transaction(async () => {
+        const current = await api.inquiry(id);
+        const replies = [...current.replies, { text, at: at() }];
+        await db.run("UPDATE inquiries SET replies_enc=?, status='replied', updated_at=? WHERE id=?",
+          [vault.seal(JSON.stringify(replies), `inquiry:${id}:replies`), at(), id]);
+        return api.inquiry(id);
+      });
+    },
+    async setInquiryStatus(id, status) {
+      if (!['new', 'replied', 'closed'].includes(status)) throw new AppError(400, 'Invalid status');
+      if (!await db.run('UPDATE inquiries SET status=?, updated_at=? WHERE id=?', [status, at(), id])) throw new AppError(404, 'Inquiry not found');
+      return api.inquiry(id);
+    },
+    async deleteInquiry(id) {
+      if (!await db.run('DELETE FROM inquiries WHERE id=?', [id])) throw new AppError(404, 'Inquiry not found');
+      return { deleted: id };
+    },
+
     // ---- Plans (admin edits; sellers and visitors see the plans in force now) ----
     async publicPlans() {
       return (await loadPlans()).filter(p => !p.archived).map(p => planView(p)).filter(Boolean);

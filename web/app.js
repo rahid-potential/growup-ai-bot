@@ -2,7 +2,7 @@
    No inline styles or handlers (the CSP forbids them); every dynamic value goes through e(). */
 const root = document.querySelector('#app');
 let user = null, page = 'Overview', products = [], orders = [], conversations = [], sim = null, chat = [], health = {};
-let subscription = null, plansCache = null, pendingPlan = null, adminTab = 'pending', adminSelected = null, adminPlanOptions = [];
+let subscription = null, plansCache = null, pendingPlan = null, adminTab = 'pending', adminSelected = null, adminPlanOptions = [], inquiryFilter = 'new', inquiryOpen = null;
 // Result of a Facebook login (?facebook=...), read once when the page loads.
 let facebookResult = new URLSearchParams(location.search).get('facebook');
 
@@ -71,7 +71,9 @@ const store = {
 let lang = store.get('growup-lang') === 'bn' ? 'bn' : 'en';
 const T = {
   en: {
-    features: 'Features', how: 'How it works', pricing: 'Pricing', faq: 'FAQ', signIn: 'Sign in', startFree: 'Start free', switchLang: 'বাংলা',
+    features: 'Features', how: 'How it works', pricing: 'Pricing', faq: 'FAQ', contact: 'Contact',
+    contactTitle: 'Ask us anything', contactText: 'Send us a message and we will reply by email.', fName: 'Name', fEmail: 'Email', fMessage: 'Message',
+    fSend: 'Send message', fSent: 'Thank you! We received your message and will reply by email.', fEmailUs: 'Or email us at', signIn: 'Sign in', startFree: 'Start free', switchLang: 'বাংলা',
     eyebrow: 'For Facebook & Messenger sellers in Bangladesh',
     heroTitle: 'Answer every customer in seconds, even at 2 AM.',
     heroText: 'GrowUp AI replies to price, stock and product questions in Bangla, English and Banglish using your own catalogue, collects cash-on-delivery orders, and hands tricky chats to you.',
@@ -101,7 +103,9 @@ const T = {
     footer: year => `Copyright © ${year} GrowUp AI. All rights reserved.`,
   },
   bn: {
-    features: 'ফিচার', how: 'যেভাবে কাজ করে', pricing: 'মূল্য', faq: 'প্রশ্নোত্তর', signIn: 'সাইন ইন', startFree: 'ফ্রি শুরু করুন', switchLang: 'English',
+    features: 'ফিচার', how: 'যেভাবে কাজ করে', pricing: 'মূল্য', faq: 'প্রশ্নোত্তর', contact: 'যোগাযোগ',
+    contactTitle: 'আমাদের জিজ্ঞেস করুন', contactText: 'মেসেজ পাঠান, আমরা ইমেইলে উত্তর দেব।', fName: 'নাম', fEmail: 'ইমেইল', fMessage: 'মেসেজ',
+    fSend: 'মেসেজ পাঠান', fSent: 'ধন্যবাদ! আপনার মেসেজ পেয়েছি, ইমেইলে উত্তর দেব।', fEmailUs: 'অথবা ইমেইল করুন:', signIn: 'সাইন ইন', startFree: 'ফ্রি শুরু করুন', switchLang: 'English',
     eyebrow: 'বাংলাদেশের ফেসবুক ও মেসেঞ্জার বিক্রেতাদের জন্য',
     heroTitle: 'রাত ২টাতেও প্রতিটি কাস্টমারকে কয়েক সেকেন্ডে উত্তর দিন।',
     heroText: 'GrowUp AI আপনার নিজের পণ্য তালিকা থেকে বাংলা, ইংরেজি ও বাংলিশে দাম, স্টক ও পণ্যের প্রশ্নের উত্তর দেয়, ক্যাশ অন ডেলিভারি অর্ডার নেয় এবং কঠিন প্রশ্ন আপনার কাছে পাঠায়।',
@@ -155,7 +159,7 @@ async function landing() {
   root.innerHTML = `<div class="landing">
     <nav class="topnav">
       <div class="brand">GrowUp<b> AI</b></div>
-      <div class="navlinks"><a href="#features">${e(t.features)}</a><a href="#how">${e(t.how)}</a><a href="#pricing">${e(t.pricing)}</a><a href="#faq">${e(t.faq)}</a></div>
+      <div class="navlinks"><a href="#features">${e(t.features)}</a><a href="#how">${e(t.how)}</a><a href="#pricing">${e(t.pricing)}</a><a href="#faq">${e(t.faq)}</a><a href="#contact">${e(t.contact)}</a></div>
       <div class="navactions"><button class="ghost" id="langswitch" lang="${lang === 'en' ? 'bn' : 'en'}">${e(t.switchLang)}</button><button class="secondary" data-auth="login">${e(t.signIn)}</button><button data-auth="register">${e(t.startFree)}</button></div>
     </nav>
     <section class="herosection">
@@ -182,11 +186,36 @@ async function landing() {
     <section id="faq" class="section alt"><h2>${e(t.faqTitle)}</h2>
       <div class="faqlist">${t.faqs.map(([q, a]) => `<details><summary>${e(q)}</summary><p>${e(a)}</p></details>`).join('')}</div>
     </section>
+    <section id="contact" class="section"><h2>${e(t.contactTitle)}</h2><p class="muted center">${e(t.contactText)}</p>
+      <form id="inquiryform" class="card contactform">
+        <div class="formgrid">
+          <div><label for="iq-name">${e(t.fName)}</label><input id="iq-name" name="name" required minlength="2" maxlength="80" autocomplete="name"></div>
+          <div><label for="iq-email">${e(t.fEmail)}</label><input id="iq-email" name="email" type="email" required maxlength="254" autocomplete="email"></div>
+          <div class="full"><label for="iq-message">${e(t.fMessage)}</label><textarea id="iq-message" name="message" required minlength="10" maxlength="2000" rows="5"></textarea></div>
+          <div class="hp" aria-hidden="true"><label for="iq-website">Website</label><input id="iq-website" name="website" tabindex="-1" autocomplete="off"></div>
+        </div>
+        <div id="inquiryerror" class="formerror" role="alert"></div>
+        <button id="inquirysend">${e(t.fSend)}</button>
+        <p class="muted small" id="contactline"></p>
+      </form>
+    </section>
     <section class="section final"><h2>${e(t.heroTitle)}</h2><button class="big" data-auth="register">${e(t.heroCta)}</button></section>
-    <footer class="footer">${e(t.footer(new Date().getFullYear()))}</footer>
+    <footer class="footer"><a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a> · <a href="/data-deletion">Data Deletion</a><br>${e(t.footer(new Date().getFullYear()))}</footer>
   </div>`;
   $('#langswitch').onclick = () => { lang = lang === 'en' ? 'bn' : 'en'; store.set('growup-lang', lang); landing(); };
   $$('[data-auth]').forEach(button => { button.onclick = () => auth(button.dataset.auth === 'register'); });
+  $('#inquiryform').onsubmit = async ev => {
+    ev.preventDefault();
+    const f = Object.fromEntries(new FormData(ev.target));
+    $('#inquirysend').disabled = true;
+    try {
+      await api('/public/inquiry', { name: f.name, email: f.email, message: f.message, website: f.website || '' });
+      ev.target.innerHTML = `<p class="notice">${e(t.fSent)}</p>`;
+    } catch (err) { $('#inquiryerror').textContent = err.message; $('#inquirysend').disabled = false; }
+  };
+  api('/public/contact').then(({ support_email: email }) => {
+    if (email && $('#contactline')) $('#contactline').innerHTML = `${e(t.fEmailUs)} <a href="mailto:${e(email)}">${e(email)}</a>`;
+  }).catch(() => {});
   try {
     plansCache = plansCache || (await api('/public/plans')).plans;
     if (!$('#plangrid')) return; // the visitor already left the landing page
@@ -327,8 +356,8 @@ function forgotPassword(prefill = '') {
 
 // ---------- seller workspace ----------
 const sellerNav = ['Overview', 'Products', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Bot replies', 'Channels', 'AI settings', 'Subscription', 'Settings'];
-const adminNav = ['Overview', 'Sellers', 'Plans', 'Payments', 'Payment methods', 'Messenger', 'AI providers', 'Settings'];
-const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉', 'AI providers': '✧', Plans: '◇' };
+const adminNav = ['Overview', 'Sellers', 'Plans', 'Payments', 'Payment methods', 'Messenger', 'AI providers', 'Inquiries', 'Settings'];
+const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉', 'AI providers': '✧', Plans: '◇', Inquiries: '✆' };
 
 function shell(content) {
   const sub = subscription?.subscription;
@@ -731,12 +760,13 @@ async function thread(id) {
 async function adminRender() {
   try {
     if (page === 'Overview') {
-      const [{ sellers }, { payments }, { plans }] = await Promise.all([api('/admin/sellers'), api('/admin/payments'), api('/admin/plans')]);
+      const [{ sellers }, { payments }, { plans }, { counts }] = await Promise.all([api('/admin/sellers'), api('/admin/payments'), api('/admin/plans'), api('/admin/inquiries?status=new')]);
       const month = new Date().toISOString().slice(0, 7);
       const revenue = payments.filter(p => p.status === 'approved' && String(p.decided_at).startsWith(month)).reduce((sum, p) => sum + p.amount_minor, 0);
       const pendingCount = payments.filter(p => p.status === 'pending').length;
       shell(heading('Platform administration', 'Sellers, plans and payments.') +
         (pendingCount ? `<div class="notice">${pendingCount} payment(s) waiting for verification. <button class="link" data-goto="Payments">Review now</button></div>` : '') +
+        (counts.new ? `<div class="notice">${counts.new} new inquir${counts.new === 1 ? 'y' : 'ies'} from the website. <button class="link" data-goto="Inquiries">Read now</button></div>` : '') +
         `<div class="grid">${metric('Sellers', sellers.length)}${metric('Paid plans active', sellers.filter(s => s.subscription.effective_plan !== 'free').length)}${metric('Pending payments', pendingCount)}${metric('Revenue this month', money(revenue))}</div>
         <div class="card"><h2>Plan mix</h2>${plans.map(plan => { const n = sellers.filter(s => s.subscription.effective_plan === plan.id).length; return `<p>${e(plan.current?.name || plan.id)} · ${n}</p><progress max="${Math.max(1, sellers.length)}" value="${n}"></progress>`; }).join('')}
         <p class="muted">Suspended sellers: ${sellers.filter(s => s.subscription.status === 'suspended').length}</p></div>`);
@@ -747,15 +777,26 @@ async function adminRender() {
     if (page === 'Payments') { await adminPayments(); return; }
     if (page === 'Payment methods') { await adminPaymentMethods(); return; }
     if (page === 'Plans') { await adminPlans(); return; }
+    if (page === 'Inquiries') { await adminInquiries(); return; }
     if (page === 'Messenger') { await adminMessenger(); return; }
     if (page === 'AI providers') { await adminAiProviders(); return; }
-    const { accounts } = await api('/admin/accounts');
+    const [{ accounts }, platform] = await Promise.all([api('/admin/accounts'), api('/admin/settings')]);
     shell(heading('Settings', 'Your admin account and all portal accounts.') +
-      `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p></div>` + accountCards() +
+      `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p></div>` +
+      `<div class="card"><h2>Support email</h2><p class="muted">Shown on the website contact section and on the Privacy Policy, Terms and Data Deletion pages. Replies to inquiries use it as the reply-to address.</p>
+        <form id="supportform" class="formgrid"><div><label for="support-email">Support email</label><input id="support-email" name="support_email" type="email" maxlength="254" placeholder="e.g. support@yourshop.com" value="${e(platform.support_email)}"></div>
+        <button class="full">Save support email</button></form>
+        ${!platform.support_email && platform.env_support_email ? `<p class="muted small">Not set here, so the server setting is used: ${e(platform.env_support_email)}</p>` : ''}
+        ${platform.email_ready ? '' : '<p class="notice warn">Sending email is not set up (SMTP_USER and SMTP_PASS), so inquiry replies cannot be sent yet.</p>'}</div>` + accountCards() +
       `<div class="card"><h2>Portal accounts</h2>${table(['Name', 'Email', 'Role'], accounts.map(a => `<tr><td>${e(a.name)}</td><td>${e(a.email)}</td><td>${status(a.role)}</td></tr>`))}
       <p class="muted">Payment details shown to sellers are managed on the <button class="link" data-goto="Payment methods">Payment methods</button> page.</p></div>`);
     $$('[data-goto]').forEach(b => { b.onclick = () => { page = b.dataset.goto; render(); }; });
     bindAccountForms();
+    $('#supportform').onsubmit = async ev => {
+      ev.preventDefault();
+      try { await api('/admin/settings', { support_email: new FormData(ev.target).get('support_email').trim() }); toast('Support email saved'); render(); }
+      catch (err) { toast(err.message); }
+    };
   } catch (err) { toast(err.message); }
 }
 
@@ -904,6 +945,7 @@ const FACEBOOK_RESULTS = {
 let messengerTest = { sender: null, chat: [] };
 const testChatHtml = () => messengerTest.chat.map(m => `<div class="bubble ${m.role === 'customer' ? 'customer' : ''}">${e(m.text)}</div>`).join('') ||
   '<div class="empty">Write a message as a customer, e.g. "hi" or "/catalog".</div>';
+const CHAT_ICON = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-12.2 7.5L3 21l2-5.8A8.4 8.4 0 1 1 21 11.5z"/><path d="m8 13 3-3 2.5 2.5L16.5 10"/></svg>';
 
 async function channelsPage() {
   const fbInfo = await api('/portal/messenger');
@@ -916,35 +958,36 @@ async function channelsPage() {
   if (fbInfo.choices) {
     main = `<h3>Choose the Page to connect</h3><form id="fbchoose">
       ${fbInfo.choices.map((p, i) => `<label class="inline pagechoice"><input type="radio" name="page_id" value="${e(p.id)}" ${i === 0 ? 'checked' : ''}> <strong>${e(p.name)}</strong> <small class="muted">ID ${e(p.id)}</small></label>`).join('')}
-      <div class="row"><button id="fbconnect">Connect this Page</button><button type="button" class="secondary" id="fbcancel">Cancel</button></div></form>`;
+      <div class="chactions"><button id="fbconnect">Connect this Page</button><button type="button" class="secondary" id="fbcancel">Cancel</button></div></form>`;
   } else if (fbInfo.page) {
     main = `<dl class="methoddetails"><dt>Page</dt><dd>${e(fbInfo.page.page_name)}</dd><dt>Page ID</dt><dd>${e(fbInfo.page.page_id)}</dd>
       <dt>Connected</dt><dd>${e(new Date(fbInfo.page.connected_at).toLocaleString('en-GB'))}</dd></dl>
       <p class="muted">${e(modeLine)}</p>
-      <div class="row"><button class="secondary" id="fbstart">Connect a different Page</button><button class="danger" id="fbdisconnect">Disconnect</button></div>`;
+      <div class="chactions"><button class="secondary" id="fbstart">Connect a different Page</button><button class="danger" id="fbdisconnect">Disconnect</button></div>`;
   } else if (fbInfo.facebook_ready) {
     main = `<p>Connect your shop's Facebook Page so the bot can answer customers on Messenger.</p>
-      <ol class="steps"><li>Click the button and log in to Facebook.</li><li>Allow GrowUp AI to manage messages for your Page.</li><li>Choose the Page here. Done.</li></ol>
-      <button id="fbstart">Connect Facebook Page</button>
-      <p class="muted small">You must be an admin of the Page. You can disconnect at any time.</p>`;
+      <ol class="chsteps"><li>Click the button and log in to Facebook.</li><li>Allow GrowUp AI to manage messages for your Page.</li><li>Choose the Page here. Done.</li></ol>
+      <div class="chactions"><button id="fbstart">Connect Facebook Page</button></div>
+      <p class="muted small chnote">You must be an admin of the Page. You can disconnect at any time.</p>`;
   } else {
     main = `<p class="notice warn">Facebook connection is not set up on this platform yet. The platform admin needs to add the Facebook app settings.</p>
       <p class="muted">Meanwhile, use <strong>Test Messenger</strong> below to see how the bot answers Messenger messages.</p>`;
   }
-  shell(heading('Connected channels', 'Connect your Facebook Page so the bot can answer on Messenger.') +
-    `<div class="card"><div class="row"><h2>Facebook Messenger</h2>${status(fbInfo.page ? (fbInfo.mode === 'live' ? 'connected' : 'test_mode') : 'not_connected')}</div>${main}</div>
-    <div class="card"><h2>Is it safe?</h2><ul class="safety">
-      <li>You log in on Facebook's own page. GrowUp AI never sees your Facebook password.</li>
-      <li>GrowUp AI only gets permission to read and answer your Page's messages. You can remove it any time here, or in Facebook settings (Business integrations).</li>
-      <li>The Page access key is stored encrypted on the server and is never shown in the browser.</li>
-      <li>Every message from Facebook is checked with a signature, and each Page can belong to only one shop.</li></ul></div>
-    <div class="card"><div class="row"><h2>Test Messenger (no Facebook needed)</h2>${status('test')}</div>
-      <p class="muted">Your message goes through the same Messenger pipeline as a real Facebook message (webhook format, inbox, bot, reply), but nothing is sent to Facebook.</p>
+  shell(`<div class="channels">${heading('Channels', 'Connect your Facebook Page so the bot can answer on Messenger.')}
+    <div class="chgrid"><div>
+      <div class="card"><div class="chhead"><span class="chicon">${CHAT_ICON}</span><h2>Facebook Messenger</h2>${status(fbInfo.page ? (fbInfo.mode === 'live' ? 'connected' : 'test_mode') : 'not_connected')}</div>${main}</div>
+      <div class="card"><h2>Is it safe?</h2><ul class="chsafety">
+        <li>You log in on Facebook's own page. GrowUp AI never sees your Facebook password.</li>
+        <li>GrowUp AI only gets permission to read and answer your Page's messages. You can remove it any time here, or in Facebook settings (Business integrations).</li>
+        <li>The Page access key is stored encrypted on the server and is never shown in the browser.</li>
+        <li>Every message from Facebook is checked with a signature, and each Page can belong to only one shop.</li></ul></div>
+    </div>
+    <div class="card chtest"><div class="chhead"><h2>Test Messenger</h2><button class="secondary compact" id="testnew">New test customer</button></div>
+      <p class="muted small">Chat as a customer to see how the bot answers. It works like a real Messenger message, but nothing is sent to Facebook.</p>
       <div class="chat" id="testchat">${testChatHtml()}</div>
-      <form class="compose" id="testcompose"><input name="text" maxlength="2000" placeholder="Write as a customer…" aria-label="Test message" required><button id="testsend">Send</button></form>
-      <p><button class="secondary" id="testnew">New test customer</button></p></div>
-    <div class="card"><h2>Recent activity</h2><button class="secondary" id="events">Show messages and replies</button><div id="eventslist"></div></div>
-    <div class="card"><small class="muted">WhatsApp and Instagram are future channels.</small></div>`);
+      <form class="compose" id="testcompose"><input name="text" maxlength="2000" placeholder="Write as a customer…" aria-label="Test message" required><button id="testsend">Send</button></form></div></div>
+    <div class="card"><div class="chhead"><h2>Recent activity</h2><button class="secondary compact" id="events">Show messages and replies</button></div><div id="eventslist"></div></div>
+    <p class="muted small">WhatsApp and Instagram are future channels.</p></div>`);
   const start = async () => {
     try { const { url } = await api('/portal/messenger/start', {}); location.assign(url); } catch (err) { toast(err.message); }
   };
@@ -1093,6 +1136,58 @@ async function adminPlans() {
     if (!confirm('Cancel this scheduled change?')) return;
     try { await api(`/admin/plans/${planId}/changes/${versionId}`, undefined, 'DELETE'); toast('Scheduled change cancelled'); adminPlans(); } catch (err) { toast(err.message); }
   }; });
+}
+
+async function adminInquiries() {
+  const { inquiries, counts, email_ready: emailReady } = await api('/admin/inquiries' + (inquiryFilter === 'all' ? '' : `?status=${inquiryFilter}`));
+  const when = iso => new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const label = s => s === 'all' ? 'All' : `${s[0].toUpperCase()}${s.slice(1)} (${counts[s] || 0})`;
+  shell(heading('Inquiries', 'Messages from the contact form on the website. Your reply is sent to the sender by email.') +
+    (emailReady ? '' : '<div class="notice warn">Sending email is not set up (SMTP_USER and SMTP_PASS), so replies cannot be sent yet.</div>') +
+    `<div class="card"><div class="row"><h2>Messages</h2><div class="row">${['new', 'replied', 'closed', 'all'].map(s =>
+      `<button class="${s === inquiryFilter ? '' : 'secondary'}" data-ifilter="${s}">${e(label(s))}</button>`).join('')}</div></div>
+    ${table(['Received', 'Name', 'Email', 'Message', 'Status', ''], inquiries.map(i => `<tr>
+      <td>${e(when(i.created_at))}</td><td><strong>${e(i.name)}</strong></td><td>${e(i.email)}</td>
+      <td class="replytext">${e(i.message.length > 90 ? i.message.slice(0, 90) + '…' : i.message)}</td><td>${status(i.status)}</td>
+      <td class="actions"><button class="secondary" data-openinq="${e(i.id)}">Open</button></td></tr>`))}</div>
+    <div id="inqdetail"></div>`);
+  $$('[data-ifilter]').forEach(b => { b.onclick = () => { inquiryFilter = b.dataset.ifilter; inquiryOpen = null; adminInquiries(); }; });
+  $$('[data-openinq]').forEach(b => { b.onclick = () => { inquiryOpen = b.dataset.openinq; showInquiry(); }; });
+  if (inquiryOpen) showInquiry();
+
+  async function showInquiry() {
+    let i;
+    try { ({ inquiry: i } = await api(`/admin/inquiries/${inquiryOpen}`)); } catch (err) { inquiryOpen = null; toast(err.message); return; }
+    $('#inqdetail').innerHTML = `<div class="card inquiry"><div class="row"><h2>${e(i.name)}</h2>${status(i.status)}</div>
+      <p><a href="mailto:${e(i.email)}">${e(i.email)}</a> · ${e(when(i.created_at))}</p>
+      <div class="inqmsg">${e(i.message)}</div>
+      ${i.replies.map(r => `<div class="inqreply"><small>Your reply · ${e(when(r.at))}</small><div>${e(r.text)}</div></div>`).join('')}
+      <form id="inqreplyform"><label for="inq-reply">Reply by email to ${e(i.email)}</label>
+        <textarea id="inq-reply" name="message" rows="5" minlength="2" maxlength="4000" required ${emailReady ? '' : 'disabled'}></textarea>
+        <div id="inqerror" class="formerror" role="alert"></div>
+        <div class="row"><div class="row">
+          <button class="secondary" type="button" id="inqstatus">${i.status === 'closed' ? 'Reopen' : 'Mark closed'}</button>
+          <button class="danger" type="button" id="inqdelete">Delete</button></div>
+          <button ${emailReady ? '' : 'disabled'}>Send reply</button></div>
+      </form></div>`;
+    $('#inqdetail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    $('#inqreplyform').onsubmit = async ev => {
+      ev.preventDefault();
+      const message = new FormData(ev.target).get('message').trim();
+      if (!confirm(`Send this reply to ${i.email}?`)) return;
+      try { await api(`/admin/inquiries/${i.id}/reply`, { message }); toast('Reply sent by email'); adminInquiries(); }
+      catch (err) { $('#inqerror').textContent = err.message; }
+    };
+    $('#inqstatus').onclick = async () => {
+      try { await api(`/admin/inquiries/${i.id}/status`, { status: i.status === 'closed' ? (i.replies.length ? 'replied' : 'new') : 'closed' }); adminInquiries(); }
+      catch (err) { toast(err.message); }
+    };
+    $('#inqdelete').onclick = async () => {
+      if (!confirm(`Delete the message from ${i.name}? This cannot be undone.`)) return;
+      try { await api(`/admin/inquiries/${i.id}`, undefined, 'DELETE'); inquiryOpen = null; toast('Inquiry deleted'); adminInquiries(); }
+      catch (err) { toast(err.message); }
+    };
+  }
 }
 
 async function adminPaymentMethods() {
