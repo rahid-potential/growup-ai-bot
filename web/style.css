@@ -340,3 +340,7 @@ td.wrapcell { white-space: normal; min-width: 170px; max-width: 260px }
 .pill-new { background: #fff3d1; color: #8a5a00 }
 .pill-replied { background: #dcf5ea; color: #087f62 }
 .pill-closed { background: #eef1f0; color: #5a6e65 }
+
+/* "I am human" check (Cloudflare Turnstile) */
+.captcha { margin: 14px 0 4px; min-height: 0; }
+.captcha:empty { margin: 0; }

@@ -65,6 +65,8 @@ The landing page has a **Contact** section (name, email, message). Messages arri
 
 Inquiries are stored encrypted. Spam limits: 10 requests per hour from one address, a hidden field that only bots fill in (they get the same answer, nothing is saved), length limits, and no more than 1,000 unanswered messages at a time.
 
+**"I am human" check.** When `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` (Cloudflare Turnstile) are set, sign-up, Forgot password and the contact form show a Cloudflare check, and the server asks Cloudflare to confirm each token before doing anything. If Cloudflare cannot be reached the request is refused, not let through. Signing in has no check. Separately, one address can create at most 10 accounts an hour.
+
 ## Admin console
 Sign in with the admin account from `data/portal-login.txt`.
 - **Overview:** seller count, active paid plans, pending payments, revenue this month, plan mix.

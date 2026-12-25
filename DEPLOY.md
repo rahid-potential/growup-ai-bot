@@ -35,6 +35,7 @@ Add the variables to the **production** environment (`vercel env add NAME produc
 | `DATABASE_POOL_MAX` | `2`. Each warm function instance keeps at most 2 connections. |
 | `DATA_KEY` | `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. **Back it up privately.** Without it the encrypted data can't be read. |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Create the admin on the first request. Password: 12+ characters. Remove `ADMIN_PASSWORD` afterwards. |
+| `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Optional, recommended. Cloudflare Turnstile keys (free: Cloudflare dashboard → Turnstile → Add widget, mode Managed, hostname of the site). With both set, sign-up, Forgot password and the contact form show an "I am human" check that the server confirms with Cloudflare. Without them the check is off. |
 | `SUPPORT_EMAIL` | Optional. Public contact address for the Privacy Policy, Terms and Data Deletion pages and the contact section, used only if Admin → Settings → Support email is empty. |
 | `AI_ENABLED`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Optional, older way. Prefer adding Claude, ChatGPT or Gemini keys after deploy in Admin → AI providers (stored encrypted in the database). These env values are used only while no provider is saved there. |
 | `SMTP_USER`, `SMTP_PASS` | For **Forgot password**: the Gmail address that sends the 6-digit code, and a Google app password for it (needs 2-Step Verification; Google Account → Security → App passwords). Without them, password reset by email is off online. |

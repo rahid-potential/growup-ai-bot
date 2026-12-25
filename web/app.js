@@ -24,6 +24,43 @@ async function api(path, body, method) {
   if (!response.ok) throw Object.assign(new Error(json.error || 'Request failed'), { status: response.status, data: json });
   return json;
 }
+// ---------- "I am human" check (Cloudflare Turnstile), only when the platform turned it on ----------
+let captchaKey = null, turnstileLoading = null;
+const NO_CAPTCHA = { on: false, token: () => '', reset() {} };
+function loadTurnstile() {
+  turnstileLoading = turnstileLoading || new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    script.async = true;
+    script.onload = () => (window.turnstile ? resolve(window.turnstile) : reject(new Error('no turnstile')));
+    script.onerror = () => { turnstileLoading = null; script.remove(); reject(new Error('blocked')); };
+    document.head.append(script);
+  });
+  return turnstileLoading;
+}
+/** Shows the check inside `box` (if it is turned on). Returns { on, token(), reset() }. */
+async function mountCaptcha(box) {
+  if (captchaKey === null) captchaKey = (await api('/public/captcha').catch(() => ({}))).site_key || '';
+  if (!captchaKey || !box) return NO_CAPTCHA;
+  try {
+    const turnstile = await loadTurnstile();
+    if (!box.isConnected) return NO_CAPTCHA; // the visitor already left this screen
+    const id = turnstile.render(box, { sitekey: captchaKey, theme: 'light' });
+    return { on: true, token: () => turnstile.getResponse(id) || '', reset: () => turnstile.reset(id) };
+  } catch {
+    box.textContent = 'The "I am human" check could not load. Check your internet connection, turn off any blocker for this site, and reload the page.';
+    box.classList.add('formerror');
+    return { on: true, token: () => '', reset() {} };
+  }
+}
+/** The token to send, or null (with a message shown) when the visitor has not finished the check yet. */
+async function captchaToken(pending, errorBox) {
+  const c = await pending;
+  const token = c.token();
+  if (c.on && !token) { errorBox.textContent = 'Please complete the "I am human" check first.'; return null; }
+  return token;
+}
+
 // ---------- browser history: each screen has its own address (?view=...) ----------
 const slug = name => name.toLowerCase().replaceAll(' ', '-');
 const viewFromUrl = () => new URLSearchParams(location.search).get('view') || '';
@@ -194,6 +231,7 @@ async function landing() {
           <div class="full"><label for="iq-message">${e(t.fMessage)}</label><textarea id="iq-message" name="message" required minlength="10" maxlength="2000" rows="5"></textarea></div>
           <div class="hp" aria-hidden="true"><label for="iq-website">Website</label><input id="iq-website" name="website" tabindex="-1" autocomplete="off"></div>
         </div>
+        <div class="captcha" id="inquirycaptcha"></div>
         <div id="inquiryerror" class="formerror" role="alert"></div>
         <button id="inquirysend">${e(t.fSend)}</button>
         <p class="muted small" id="contactline"></p>
@@ -204,14 +242,18 @@ async function landing() {
   </div>`;
   $('#langswitch').onclick = () => { lang = lang === 'en' ? 'bn' : 'en'; store.set('growup-lang', lang); landing(); };
   $$('[data-auth]').forEach(button => { button.onclick = () => auth(button.dataset.auth === 'register'); });
+  const inquiryCaptcha = mountCaptcha($('#inquirycaptcha'));
   $('#inquiryform').onsubmit = async ev => {
     ev.preventDefault();
     const f = Object.fromEntries(new FormData(ev.target));
+    $('#inquiryerror').textContent = '';
+    const captcha = await captchaToken(inquiryCaptcha, $('#inquiryerror'));
+    if (captcha === null) return;
     $('#inquirysend').disabled = true;
     try {
-      await api('/public/inquiry', { name: f.name, email: f.email, message: f.message, website: f.website || '' });
+      await api('/public/inquiry', { name: f.name, email: f.email, message: f.message, website: f.website || '', captcha });
       ev.target.innerHTML = `<p class="notice">${e(t.fSent)}</p>`;
-    } catch (err) { $('#inquiryerror').textContent = err.message; $('#inquirysend').disabled = false; }
+    } catch (err) { $('#inquiryerror').textContent = err.message; $('#inquirysend').disabled = false; (await inquiryCaptcha).reset(); }
   };
   api('/public/contact').then(({ support_email: email }) => {
     if (email && $('#contactline')) $('#contactline').innerHTML = `${e(t.fEmailUs)} <a href="mailto:${e(email)}">${e(email)}</a>`;
@@ -245,6 +287,7 @@ function auth(register = false, notice = '') {
         <label for="password">Password</label><input id="password" type="password" name="password" minlength="12" maxlength="128" required autocomplete="${register ? 'new-password' : 'current-password'}" aria-describedby="pwhint">
         <div class="pwrow"><small id="pwhint">At least 12 characters.</small><label class="inline"><input type="checkbox" id="showpw"> Show password</label></div>
         ${register ? '' : '<p class="right"><button type="button" class="link" id="forgot">Forgot password?</button></p>'}
+        ${register ? '<div class="captcha" id="authcaptcha"></div>' : ''}
         <button id="submit">${register ? 'Create account' : 'Sign in'}</button>
       </form>
       <p class="muted center">${register ? 'Already have an account?' : 'New seller?'} <button class="link" id="switch">${register ? 'Sign in' : 'Create a free account'}</button></p>
@@ -254,6 +297,7 @@ function auth(register = false, notice = '') {
   $('#switch').onclick = () => auth(!register);
   if (!register) $('#forgot').onclick = () => forgotPassword($('#email').value.trim());
   $('#showpw').onchange = ev => { $('#password').type = ev.target.checked ? 'text' : 'password'; };
+  const authCaptcha = register ? mountCaptcha($('#authcaptcha')) : Promise.resolve(NO_CAPTCHA);
   $('#login').onsubmit = async ev => {
     ev.preventDefault();
     const data = Object.fromEntries(new FormData(ev.target));
@@ -262,6 +306,9 @@ function auth(register = false, notice = '') {
     if (register && !String(data.name || '').trim()) { error.textContent = 'Enter your business name.'; return; }
     if (!/^\S+@\S+\.\S+$/.test(data.email)) { error.textContent = 'Enter a valid email address.'; return; }
     if (String(data.password).length < 12) { error.textContent = 'Password must be at least 12 characters.'; return; }
+    const captcha = await captchaToken(authCaptcha, error);
+    if (captcha === null) return;
+    if (register) data.captcha = captcha;
     $('#submit').disabled = true;
     try {
       user = await api('/auth/' + (register ? 'register' : 'login'), data);
@@ -270,6 +317,7 @@ function auth(register = false, notice = '') {
     } catch (err) {
       error.textContent = err.message;
       $('#submit').disabled = false;
+      (await authCaptcha).reset();
     }
   };
   $(register ? '#name' : '#email').focus();
@@ -293,14 +341,19 @@ function forgotPassword(prefill = '') {
     frame(`<h1>Forgot password</h1><p class="muted">Enter the full email address you use to sign in.</p>
       <div id="formerror" class="formerror" role="alert" aria-live="assertive">${e(error)}</div>
       <form id="fp1" novalidate><label for="fpemail">Email address</label><input id="fpemail" type="email" name="email" required autocomplete="email" value="${e(email)}">
+      <div class="captcha" id="fpcaptcha"></div>
       <button id="fpsend">Send code</button></form>`);
+    const fpCaptcha = mountCaptcha($('#fpcaptcha'));
     $('#fp1').onsubmit = async ev => {
       ev.preventDefault();
       email = $('#fpemail').value.trim().toLowerCase();
+      $('#formerror').textContent = '';
       if (!/^\S+@\S+\.\S+$/.test(email)) { $('#formerror').textContent = 'Enter your full email address.'; return; }
+      const captcha = await captchaToken(fpCaptcha, $('#formerror'));
+      if (captcha === null) return;
       busy('#fpsend', true);
-      try { const r = await api('/auth/forgot', { email }); askCode(r.message); }
-      catch (err) { $('#formerror').textContent = err.message; busy('#fpsend', false); }
+      try { const r = await api('/auth/forgot', { email, captcha }); askCode(r.message); }
+      catch (err) { $('#formerror').textContent = err.message; busy('#fpsend', false); (await fpCaptcha).reset(); }
     };
     $('#fpemail').focus();
   };
@@ -321,6 +374,8 @@ function forgotPassword(prefill = '') {
       catch (err) { $('#formerror').textContent = err.message; busy('#fpverify', false); }
     };
     $('#fpresend').onclick = async () => {
+      // With the "I am human" check on, a new code is asked for from the email screen, where the check is.
+      if ((await mountCaptcha(null), captchaKey)) return askEmail();
       try { const r = await api('/auth/forgot', { email }); askCode(r.message); toast('If the email has an account, a new code is on its way. You can ask again after a minute.'); }
       catch (err) { $('#formerror').textContent = err.message; }
     };

@@ -7,12 +7,12 @@ import { createPortal } from '../web/portal.mjs';
 const HOST = 'portal-test.example', ORIGIN = `https://${HOST}`;
 
 // Production-mode portal (HTTPS host/origin rules, __Host- cookies) on an in-memory database.
-async function portalFixture(t, { extraEnv = {}, graphFetch, aiFetch } = {}) {
+async function portalFixture(t, { extraEnv = {}, graphFetch, aiFetch, captchaFetch } = {}) {
   const adminPassword = randomBytes(12).toString('base64url');
   const env = { NODE_ENV: 'production', PUBLIC_URL: ORIGIN, DATA_KEY: randomBytes(32).toString('base64'),
     ADMIN_EMAIL: 'admin@portal-test.example', ADMIN_PASSWORD: adminPassword, ...extraEnv };
   const mail = []; // emails the portal "sent"
-  const portal = await createPortal(env, { database: {}, graphFetch, aiFetch, mailer: async message => { mail.push(message); } });
+  const portal = await createPortal(env, { database: {}, graphFetch, aiFetch, captchaFetch, mailer: async message => { mail.push(message); } });
   const server = createServer(portal.handler);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.close(); await portal.close(); });
@@ -35,7 +35,7 @@ async function portalFixture(t, { extraEnv = {}, graphFetch, aiFetch } = {}) {
   const page = path => new Promise((resolve, reject) => {
     request({ host: '127.0.0.1', port, path, headers: { Host: HOST } }, res => {
       let text = ''; res.on('data', d => { text += d; });
-      res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'], text }));
+      res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'], csp: res.headers['content-security-policy'], text }));
     }).on('error', reject).end();
   });
   return { call, page, login, mail, portal, adminEmail: env.ADMIN_EMAIL, adminPassword };
@@ -401,4 +401,60 @@ test('website inquiries: visitors send a message, it is stored encrypted, the ad
   let limited = false;
   for (let i = 0; i < 8 && !limited; i++) limited = (await f.call('/public/inquiry', { body: good })).status === 429;
   assert.ok(limited, 'rate limited');
+});
+
+test('captcha: with Turnstile keys, sign-up, password reset and the contact form need a token Cloudflare accepts', async (t) => {
+  const checks = [];
+  let reachable = true;
+  const captchaFetch = async (url, init) => {
+    if (!reachable) throw new Error('offline');
+    const form = new URLSearchParams(init.body);
+    checks.push({ url, secret: form.get('secret'), token: form.get('response') });
+    return new Response(JSON.stringify({ success: form.get('response') === 'good-token' }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  const f = await portalFixture(t, { captchaFetch, extraEnv: { TURNSTILE_SITE_KEY: '0x4AAAAAAAtestsitekey', TURNSTILE_SECRET_KEY: 'secret-for-tests' } });
+  assert.deepEqual((await f.call('/public/captcha')).json, { site_key: '0x4AAAAAAAtestsitekey' });
+  assert.match((await f.page('/')).csp, /script-src 'self' https:\/\/challenges\.cloudflare\.com; frame-src 'self' https:\/\/challenges\.cloudflare\.com;/);
+
+  const seller = { name: 'Captcha Shop', email: 'cap@shop.example', password: 'seller-password-1' };
+  let r = await f.call('/auth/register', { body: seller });
+  assert.equal(r.status, 400); assert.match(r.json.error, /I am human/);
+  r = await f.call('/auth/register', { body: { ...seller, captcha: 'bad-token' } });
+  assert.equal(r.status, 400); assert.match(r.json.error, /failed or expired/);
+  r = await f.call('/auth/register', { body: { ...seller, captcha: 'good-token' } });
+  assert.equal(r.status, 200);
+  assert.equal(checks.at(-1).url, 'https://challenges.cloudflare.com/turnstile/v0/siteverify');
+  assert.equal(checks.at(-1).secret, 'secret-for-tests');
+  // Signing in does not ask for the check.
+  assert.equal((await f.login(seller.email, seller.password)).status, 200);
+
+  r = await f.call('/auth/forgot', { body: { email: seller.email } });
+  assert.equal(r.status, 400);
+  r = await f.call('/auth/forgot', { body: { email: seller.email, captcha: 'good-token' } });
+  assert.equal(r.status, 200); assert.equal(f.mail.length, 1);
+
+  const inquiry = { name: 'Karim', email: 'karim@customer.example', message: 'Instagram connect kora jabe?' };
+  r = await f.call('/public/inquiry', { body: inquiry });
+  assert.equal(r.status, 400);
+  r = await f.call('/public/inquiry', { body: { ...inquiry, captcha: 'good-token' } });
+  assert.equal(r.status, 201);
+  const admin = (await f.login('admin@portal-test.example', f.adminPassword)).cookie;
+  assert.equal((await f.call('/admin/inquiries?status=new', { cookie: admin })).json.inquiries.length, 1);
+
+  // If Cloudflare cannot be reached, the request is refused, not let through.
+  reachable = false;
+  r = await f.call('/public/inquiry', { body: { ...inquiry, captcha: 'good-token' } });
+  assert.equal(r.status, 503);
+  assert.equal((await f.call('/admin/inquiries?status=new', { cookie: admin })).json.inquiries.length, 1);
+});
+
+test('captcha is off without both keys; sign-ups from one address are limited', async (t) => {
+  const f = await portalFixture(t, { extraEnv: { TURNSTILE_SITE_KEY: '0x4AAAAAAAtestsitekey' } });
+  assert.deepEqual((await f.call('/public/captcha')).json, { site_key: '' });
+  assert.doesNotMatch((await f.page('/')).csp, /cloudflare/);
+  const statuses = [];
+  for (let i = 0; i < 11; i++) {
+    statuses.push((await f.call('/auth/register', { body: { name: `Shop ${i}`, email: `shop${i}@many.example`, password: 'seller-password-1' } })).status);
+  }
+  assert.deepEqual(statuses, [...Array(10).fill(200), 429]);
 });

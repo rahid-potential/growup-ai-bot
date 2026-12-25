@@ -59,7 +59,7 @@ function defaultMailer(env, production) {
   return null;
 }
 
-export async function createPortal(env = process.env, { database, mailer, graphFetch, aiFetch, aiClient } = {}) {
+export async function createPortal(env = process.env, { database, mailer, graphFetch, aiFetch, aiClient, captchaFetch } = {}) {
   const production = isProduction(env);
   const vault = createVault(env.DATA_KEY);
   const publicOrigin = production ? productionOrigin(env) : null;
@@ -115,6 +115,38 @@ export async function createPortal(env = process.env, { database, mailer, graphF
   /** The public support address: the admin's setting, else SUPPORT_EMAIL. */
   const contactEmail = async () => supportEmail({ SUPPORT_EMAIL: await store.platformSetting('support_email') }) || supportEmail(env);
   const accountLimit = createLimiter(10, 15 * 60 * 1000);     // per email per 15 minutes
+  const registerLimit = createLimiter(10, 60 * 60 * 1000);    // new accounts per client IP per hour
+
+  // ---- Captcha (Cloudflare Turnstile): on only when both keys are set ----
+  const captcha = {
+    siteKey: /^[0-9A-Za-z_-]{10,100}$/.test(env.TURNSTILE_SITE_KEY || '') ? env.TURNSTILE_SITE_KEY : '',
+    secret: String(env.TURNSTILE_SECRET_KEY || ''),
+  };
+  const captchaReady = Boolean(captcha.siteKey && captcha.secret);
+  if (production && (env.TURNSTILE_SITE_KEY || env.TURNSTILE_SECRET_KEY) && !captchaReady) {
+    console.warn('Captcha is off: set both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY.');
+  }
+  const CAPTCHA_HOST = 'https://challenges.cloudflare.com';
+  const CAPTCHA_MISSING = 'Please complete the "I am human" check and try again.';
+  /** Refuses the request unless Cloudflare confirms the visitor's one-time captcha token. */
+  async function checkCaptcha(req, body) {
+    if (!captchaReady) return;
+    const token = typeof body.captcha === 'string' ? body.captcha : '';
+    if (!token || token.length > 2048) fail(400, CAPTCHA_MISSING);
+    let result;
+    try {
+      const response = await (captchaFetch || globalThis.fetch)(`${CAPTCHA_HOST}/turnstile/v0/siteverify`, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ secret: captcha.secret, response: token, remoteip: clientIp(req) }).toString(),
+      });
+      result = await response.json();
+    } catch {
+      console.error('Could not reach Cloudflare to check a captcha.');
+      fail(503, 'The "I am human" check is not working right now. Please try again in a minute.');
+    }
+    if (result?.success !== true) fail(400, 'The "I am human" check failed or expired. Please try it again.');
+  }
   const randomHex = () => randomBytes(32).toString('hex');
   const newPassword = () => randomBytes(12).toString('base64url');
   const passwordHash = (password, salt) => scryptSync(password, salt, 64).toString('hex');
@@ -228,6 +260,8 @@ export async function createPortal(env = process.env, { database, mailer, graphF
     if (path === '/auth/register') {
       const name = String(body.name || '').trim();
       if (!name || name.length > 100) fail(400, 'Business name is required');
+      registerLimit(clientIp(req));
+      await checkCaptcha(req, body);
       if (await db.one('SELECT 1 AS x FROM portal_accounts WHERE email=?', [email])) fail(409, 'An account with this email already exists');
       await store.transaction(async () => {
         const created = await store.createTenant({ name });
@@ -591,6 +625,7 @@ export async function createPortal(env = process.env, { database, mailer, graphF
 
     if (path === '/auth/forgot') {
       if (!sendMail) fail(503, 'Password reset by email is not set up yet. Contact the platform admin.');
+      await checkCaptcha(req, body);
       const row = await db.one('SELECT email FROM portal_accounts WHERE email=?', [email]);
       // Same answer whether or not the email has an account, so the form cannot be used to find accounts.
       if (!row) return send(res, 200, { status: 'sent', message: RESET_SENT });
@@ -678,7 +713,9 @@ export async function createPortal(env = process.env, { database, mailer, graphF
     try {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Referrer-Policy', 'no-referrer');
-      res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'");
+      // The captcha needs Cloudflare's script and its frame; nothing else from outside is allowed.
+      const outside = captchaReady ? ` ${CAPTCHA_HOST}` : '';
+      res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'${outside}; frame-src 'self'${outside}; style-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'`);
       if (production) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
       const url = new URL(req.url, 'http://localhost');
       const path = url.pathname, method = req.method;
@@ -697,6 +734,7 @@ export async function createPortal(env = process.env, { database, mailer, graphF
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         return res.end(legalPage(path, { email: await contactEmail() }));
       }
+      if (path === '/public/captcha' && method === 'GET') return send(res, 200, { site_key: captchaReady ? captcha.siteKey : '' });
       if (path === '/public/contact' && method === 'GET') return send(res, 200, { support_email: await contactEmail() });
       if (ASSETS[path] && method === 'GET') {
         res.setHeader('Content-Type', ASSETS[path].type);
@@ -727,8 +765,11 @@ export async function createPortal(env = process.env, { database, mailer, graphF
         if (method !== 'POST') fail(405, 'Method not allowed');
         inquiryLimit(clientIp(req));
         // A hidden field people never see: bots that fill it get the same answer, and nothing is saved.
-        const { website, ...fields } = body;
-        if (!website) await store.createInquiry(fields);
+        const { website, captcha: token, ...fields } = body;
+        if (!website) {
+          await checkCaptcha(req, { captcha: token });
+          await store.createInquiry(fields);
+        }
         return send(res, 201, { status: 'received' });
       }
       const a = await account(req);
