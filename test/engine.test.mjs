@@ -119,7 +119,7 @@ test('explicit customer confirmation creates only a request with exact validated
   assert.deepEqual(submitted.action, {
     type: 'create_order', sku: 'TSHIRT-BLK-M', quantity: 1,
     customer: { name: 'Nila', phone: '01700000000', address: 'Demo building, Demo area, Dhaka' },
-    unit_price_minor: 65000, delivery_fee_minor: 6000,
+    unit_price_minor: 65000, delivery_fee_minor: 6000, code: '', discount_minor: 0, delivery_discount_minor: 0,
   });
   assert.equal(submitted.state.stage, 'browse');
   assert.equal(submitted.state.customer, undefined);

@@ -410,9 +410,9 @@ function forgotPassword(prefill = '') {
 }
 
 // ---------- seller workspace ----------
-const sellerNav = ['Overview', 'Products', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Bot replies', 'Channels', 'AI settings', 'Subscription', 'Settings'];
+const sellerNav = ['Overview', 'Products', 'Offers', 'Orders', 'Customers', 'Live inbox', 'Bot playground', 'Bot replies', 'Channels', 'AI settings', 'Subscription', 'Settings'];
 const adminNav = ['Overview', 'Sellers', 'Plans', 'Payments', 'Payment methods', 'Messenger', 'AI providers', 'Inquiries', 'Settings'];
-const icons = { Overview: '◫', Products: '▦', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉', 'AI providers': '✧', Plans: '◇', Inquiries: '✆' };
+const icons = { Overview: '◫', Products: '▦', Offers: '%', Orders: '▤', Customers: '♙', 'Live inbox': '◉', 'Bot playground': '✦', 'Bot replies': '✎', Channels: '↗', 'AI settings': '✧', Subscription: '◇', Settings: '⚙', Sellers: '♙', Payments: '৳', 'Payment methods': '▣', Messenger: '✉', 'AI providers': '✧', Plans: '◇', Inquiries: '✆' };
 
 function shell(content) {
   const sub = subscription?.subscription;
@@ -502,7 +502,7 @@ function render() {
   }
   if (page === 'Orders') {
     shell(heading('Orders', 'Review requests before committing stock.') + `<div class="card">${table(['Reference', 'Customer', 'Product', 'Total', 'Status', 'Actions'], orders.map(o =>
-      `<tr><td>${short(o.id)}</td><td>${e(o.customer?.name)}<br><small>${e(o.customer?.phone)} · ${e(o.customer?.address)}</small></td><td>${e(o.product_name)} × ${o.quantity}<br><small>${e(o.product_variant)}</small></td><td>${money(o.total_minor)}</td><td>${status(o.status)}</td>
+      `<tr><td>${short(o.id)}</td><td>${e(o.customer?.name)}<br><small>${e(o.customer?.phone)} · ${e(o.customer?.address)}</small></td><td>${e(o.product_name)} × ${o.quantity}<br><small>${e(o.product_variant)}</small></td><td>${money(o.total_minor)}${Number(o.discount_minor) ? `<br><small>${e(o.offer_name)}: -${money(o.discount_minor)}</small>` : ''}</td><td>${status(o.status)}</td>
       <td class="actions">${o.status === 'pending_seller_confirmation' ? `<button data-order="${e(o.id)}/confirm">Accept</button><button class="danger" data-order="${e(o.id)}/reject">Reject</button>` : ''}</td></tr>`))}</div>`);
     $$('[data-order]').forEach(b => { b.onclick = async () => {
       if (!confirm('Apply this order decision?')) return;
@@ -537,6 +537,7 @@ function render() {
   }
   if (page === 'Channels') { channelsPage().catch(err => toast(err.message)); return; }
   if (page === 'AI settings') { aiSettingsPage().catch(err => toast(err.message)); return; }
+  if (page === 'Offers') { offersPage().catch(err => toast(err.message)); return; }
   if (page === 'Bot replies') { botRepliesPage(); return; }
   if (page === 'Subscription') { subscriptionPage(); return; }
   shell(heading('Settings', 'Account and workspace details.') + `<div class="card"><h2>${e(user.name)}</h2><p>Sign-in email: <strong>${e(user.email)}</strong></p><p>Role: ${e(user.role)}</p><p class="muted">Sessions expire after eight hours.</p></div>` + accountCards());
@@ -919,6 +920,104 @@ async function adminPayments() {
 }
 
 // ---------- AI settings (seller): the AI moderator ----------
+// ---------- Offers (seller): discounts the system applies to prices and order totals ----------
+let offerEdit = null; // the offer being edited: an offer, {} for a new one, or null
+const DHAKA_MS = 6 * 3600000;
+const toDhakaInput = ms => new Date(ms + DHAKA_MS).toISOString().slice(0, 16);
+const fromDhakaInput = value => (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ? Date.parse(`${value}:00Z`) - DHAKA_MS : NaN);
+const dhakaTime = ms => new Date(ms + DHAKA_MS).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' });
+
+async function offersPage() {
+  const { offers, products: items, now } = await api('/portal/offers');
+  const phase = o => !o.active ? 'off' : now < o.starts_at ? 'scheduled' : now >= o.ends_at ? 'ended' : 'running';
+  const what = o => o.kind === 'percent' ? `${o.value}% off each item` : o.kind === 'amount' ? `${money(o.value)} off each item` : 'Free delivery';
+  const on = o => o.skus.length ? [...new Set(o.skus.map(s => items.find(p => p.sku === s)?.name || s))].join(', ') : 'All products';
+  const rows = offers.map(o => `<tr><td><strong>${e(o.name)}</strong>${o.code ? `<br><small>Code: <code>${e(o.code)}</code></small>` : ''}</td>
+    <td>${e(what(o))}${o.min_order_minor ? `<br><small>Orders of ${money(o.min_order_minor)}+</small>` : ''}</td><td>${e(on(o))}</td>
+    <td>${e(dhakaTime(o.starts_at))} –<br>${e(dhakaTime(o.ends_at))}</td><td>${status(phase(o))}</td>
+    <td class="actions"><button class="secondary" data-offeredit="${e(o.id)}">Edit</button>
+      <button class="secondary" data-offertoggle="${e(o.id)}">${o.active ? 'Turn off' : 'Turn on'}</button>
+      <button class="danger" data-offerdel="${e(o.id)}">Delete</button></td></tr>`);
+  const f = offerEdit;
+  const form = !f ? '' : (() => {
+    const kind = f.kind || 'percent', chosen = new Set(f.skus || []);
+    const starts = f.starts_at ?? now, ends = f.ends_at ?? now + 7 * 86400000;
+    return `<div class="card" id="offercard"><h2>${f.id ? 'Edit offer' : 'New offer'}</h2>
+      <form id="offerform" novalidate>
+        <div class="formgrid">
+          <div><label for="of-name">Offer name (customers see it)</label><input id="of-name" name="name" maxlength="60" required value="${e(f.name || '')}" placeholder="e.g. Eid Offer"></div>
+          <div><label for="of-kind">What the customer gets</label><select id="of-kind" name="kind">
+            <option value="percent" ${kind === 'percent' ? 'selected' : ''}>A percent off each item</option>
+            <option value="amount" ${kind === 'amount' ? 'selected' : ''}>Taka off each item</option>
+            <option value="free_delivery" ${kind === 'free_delivery' ? 'selected' : ''}>Free delivery</option></select></div>
+          <div id="of-valuebox"><label for="of-value" id="of-valuelabel"></label><input id="of-value" name="value" type="number" min="1" step="1" inputmode="numeric"
+            value="${f.kind === 'amount' ? e(f.value / 100) : f.kind === 'percent' ? e(f.value) : ''}"></div>
+          <div><label for="of-min">Minimum order in taka (optional)</label><input id="of-min" name="min" type="number" min="0" step="1" inputmode="numeric" value="${f.min_order_minor ? e(f.min_order_minor / 100) : ''}" placeholder="No minimum"></div>
+          <div><label for="of-start">Starts (Dhaka time)</label><input id="of-start" name="starts" type="datetime-local" required value="${e(toDhakaInput(starts))}"></div>
+          <div><label for="of-end">Ends (Dhaka time)</label><input id="of-end" name="ends" type="datetime-local" required value="${e(toDhakaInput(ends))}"></div>
+          <div><label for="of-code">Coupon code (optional)</label><input id="of-code" name="code" maxlength="20" value="${e(f.code || '')}" placeholder="e.g. EID10" autocapitalize="characters"></div>
+          <div><label class="inline"><input type="checkbox" name="active" ${f.active === false ? '' : 'checked'}> Offer is on</label></div>
+        </div>
+        <p class="muted small">With a coupon code, only customers who give the code get the offer (in chat, or <code>/code EID10</code>). The bot never tells anyone the code: share it yourself, for example in a Facebook post. Without a code, every customer gets it and the offer price is shown with the product.</p>
+        <fieldset class="offerproducts"><legend>Which products</legend>
+          <label class="inline"><input type="radio" name="scope" value="all" ${chosen.size ? '' : 'checked'}> All products</label>
+          <label class="inline"><input type="radio" name="scope" value="some" ${chosen.size ? 'checked' : ''}> Only these:</label>
+          <div id="of-list" class="offerlist">${items.map(p => `<label class="inline"><input type="checkbox" name="sku" value="${e(p.sku)}" ${chosen.has(p.sku) ? 'checked' : ''}> ${e(p.name)} <small class="muted">${e(p.variant || '')} · ${money(p.price_minor)}</small></label>`).join('') || '<p class="muted">Add products first.</p>'}</div>
+        </fieldset>
+        <div id="offererror" class="formerror" role="alert"></div>
+        <div class="row"><button type="button" class="secondary" id="offercancel">Cancel</button><button>${f.id ? 'Save changes' : 'Create offer'}</button></div>
+      </form></div>`;
+  })();
+  shell(heading('Offers', 'Run discounts and free delivery. The system works out every offer price; the AI and the bot only show it.') +
+    `<div class="card"><div class="row"><h2>Your offers</h2><button id="offernew">New offer</button></div>
+      ${table(['Offer', 'Gives', 'Products', 'Runs', 'Status', 'Actions'], rows)}
+      <p class="muted small">One offer per order: when several fit, the customer gets the one that saves the most. Each order shows the offer it got. Price bargaining in chat is still passed to you.</p></div>` + form);
+  $('#offernew').onclick = () => { offerEdit = {}; offersPage().then(() => $('#of-name')?.focus()); };
+  $$('[data-offeredit]').forEach(b => { b.onclick = () => { offerEdit = offers.find(o => o.id === b.dataset.offeredit); offersPage().then(() => $('#offercard')?.scrollIntoView()); }; });
+  $$('[data-offertoggle]').forEach(b => { b.onclick = async () => {
+    const { id, ...o } = offers.find(x => x.id === b.dataset.offertoggle);
+    try { await api(`/portal/offers/${id}`, { ...o, active: !o.active }); toast(o.active ? 'Offer turned off' : 'Offer turned on'); offersPage(); } catch (err) { toast(err.message); }
+  }; });
+  $$('[data-offerdel]').forEach(b => { b.onclick = async () => {
+    if (!confirm('Delete this offer? Orders that already got it keep their price.')) return;
+    try { await api(`/portal/offers/${b.dataset.offerdel}`, undefined, 'DELETE'); if (offerEdit?.id === b.dataset.offerdel) offerEdit = null; toast('Offer deleted'); offersPage(); } catch (err) { toast(err.message); }
+  }; });
+  if (!f) return;
+  const sync = () => {
+    const kind = $('#of-kind').value;
+    $('#of-valuebox').hidden = kind === 'free_delivery';
+    $('#of-valuelabel').textContent = kind === 'percent' ? 'Percent off (1–90)' : 'Taka off each item';
+    $('#of-list').hidden = !$('input[name="scope"][value="some"]').checked;
+  };
+  $('#of-kind').onchange = sync;
+  $$('input[name="scope"]').forEach(r => { r.onchange = sync; });
+  sync();
+  $('#offercancel').onclick = () => { offerEdit = null; offersPage(); };
+  $('#offerform').onsubmit = async ev => {
+    ev.preventDefault();
+    const d = new FormData(ev.target), error = $('#offererror');
+    const kind = d.get('kind'), raw = Number(d.get('value'));
+    const body = {
+      name: String(d.get('name') || '').trim(), kind,
+      value: kind === 'percent' ? raw : kind === 'amount' ? Math.round(raw * 100) : 0,
+      skus: d.get('scope') === 'some' ? d.getAll('sku') : [],
+      min_order_minor: Math.round(Number(d.get('min') || 0) * 100),
+      code: String(d.get('code') || '').trim().toUpperCase(),
+      starts_at: fromDhakaInput(String(d.get('starts'))), ends_at: fromDhakaInput(String(d.get('ends'))),
+      active: d.get('active') === 'on',
+    };
+    error.textContent = '';
+    if (body.name.length < 2) { error.textContent = 'Give the offer a name.'; return; }
+    if (kind !== 'free_delivery' && !(raw > 0)) { error.textContent = kind === 'percent' ? 'Enter the percent off.' : 'Enter the taka off.'; return; }
+    if (d.get('scope') === 'some' && !body.skus.length) { error.textContent = 'Choose at least one product, or choose All products.'; return; }
+    if (!Number.isFinite(body.starts_at) || !Number.isFinite(body.ends_at)) { error.textContent = 'Enter when the offer starts and ends.'; return; }
+    try {
+      await api(f.id ? `/portal/offers/${f.id}` : '/portal/offers', body);
+      offerEdit = null; toast(f.id ? 'Offer saved' : 'Offer created'); offersPage();
+    } catch (err) { error.textContent = err.message; }
+  };
+}
+
 async function aiSettingsPage() {
   const ai = await api('/portal/ai');
   const sub = subscription.subscription;
@@ -937,7 +1036,8 @@ async function aiSettingsPage() {
     <div class="card"><h2>How orders stay safe</h2><ul class="safety">
       <li>Products, prices and stock come only from your product list. The AI cannot set or change a price.</li>
       <li>Before an order, the customer sees a summary made by the system (product, quantity, price, delivery, total) and must reply "yes".</li>
-      <li>A reply that mentions an unknown price, a discount, a free item or a confirmed order is blocked before it is sent.</li>
+      <li>A reply that mentions an unknown price, a discount you did not set up in Offers, a free item or a confirmed order is blocked before it is sent.</li>
+      <li>Offers from your Offers page are worked out by the system, not the AI, and checked again when the order is saved.</li>
       <li>Bargaining, complaints and changes to a sent order are passed to you. Every order still waits for your approval in Orders.</li>
       <li>Customers' phone numbers and emails are hidden from the AI service.</li></ul>
       <p class="muted">Try it in Channels → Test Messenger, or in the Bot playground.</p></div>`);

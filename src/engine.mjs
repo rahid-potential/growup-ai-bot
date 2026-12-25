@@ -2,7 +2,9 @@
  * Pure commerce conversation state machine.
  * The language model cannot set prices, quantities, customer details, or order status.
  * The caller must supply only the authenticated shop's products and customer's orders.
+ * Offer discounts are worked out in src/offers.mjs from the seller's saved offers.
  */
+import { describeOffer, isRunning, normalizeCode, publicOffers, quote, shownPrice } from './offers.mjs';
 const STAGES = new Set(['browse', 'name', 'phone', 'address', 'confirm', 'human']);
 const DIGITS = '০১২৩৪৫৬৭৮৯';
 export const MAX_QUANTITY = 20;
@@ -177,11 +179,17 @@ export function lexicalMatches(text, products) {
   return scored.sort((a, b) => b.score - a.score).map(item => item.product).slice(0, 5);
 }
 
-function listItems(products, language) {
+/** "BDT 1200.00", or "BDT 1200.00 → BDT 1080.00 (Eid Offer)" while an offer for everyone is running. */
+export function priceText(product, offers = [], now = Date.now()) {
+  const offer = shownPrice(offers, product, now);
+  return offer ? `${amount(product.price_minor)} → ${amount(offer.price_minor)} (${offer.offer_name})` : amount(product.price_minor);
+}
+
+function listItems(products, language, offers = [], now = Date.now()) {
   if (!products.length) return choose(language, 'There are no products in this catalogue yet.', 'এই ক্যাটালগে এখনো কোনো পণ্য নেই।');
   const lines = products.map(product =>
     // Customers see price and whether an item is available, never the stock count.
-    `${product.sku} | ${product.name} | ${product.variant || '-'} | ${amount(product.price_minor)}` +
+    `${product.sku} | ${product.name} | ${product.variant || '-'} | ${priceText(product, offers, now)}` +
     (!isAvailable(product) ? ` | ${choose(language, 'Unavailable', 'পাওয়া যাচ্ছে না')}`
       : product.stock > 0 ? '' : ` | ${choose(language, 'Out of stock', 'স্টক শেষ')}`)
   );
@@ -219,10 +227,11 @@ function help(language) {
   return choose(language,
     'I’m this shop’s automated assistant. I can help with products and cash-on-delivery order requests.\n' +
     '/catalog — see products\n/buy SKU [quantity] — start an order request\n' +
-    '/orders — see your requests\n/human — ask the seller\n/cancel — discard the current draft\n' +
+    '/code CODE — use a coupon code\n/orders — see your requests\n/human — ask the seller\n/cancel — discard the current draft\n' +
     '/lang bn or /lang en — choose language\nAsk a product question in English, Bangla, or Banglish.',
     'আমি এই দোকানের স্বয়ংক্রিয় সহকারী। পণ্য এবং ক্যাশ অন ডেলিভারি অর্ডারের অনুরোধে সাহায্য করি।\n' +
     '/catalog — পণ্য দেখুন\n/buy SKU [quantity] — অর্ডারের অনুরোধ শুরু করুন\n' +
+    '/code CODE — কুপন কোড ব্যবহার করুন\n' +
     '/orders — আপনার অনুরোধগুলো দেখুন\n/human — বিক্রেতার সাহায্য নিন\n/cancel — বর্তমান খসড়া বাতিল করুন\n' +
     '/lang bn বা /lang en — ভাষা বদলান\nবাংলা, ইংরেজি বা বাংলিশে পণ্য সম্পর্কে প্রশ্ন করতে পারেন।'
   );
@@ -231,11 +240,13 @@ function help(language) {
 /** The order summary. mode 'chat' asks for a plain yes instead of the /confirm command (AI moderator). */
 export function summary(state, product, language, mode = 'command') {
   const cart = state.cart;
-  const total = cart.unit_price_minor * cart.quantity + cart.delivery_fee_minor;
+  const off = (cart.discount_minor || 0) + (cart.delivery_discount_minor || 0);
+  const total = cart.unit_price_minor * cart.quantity + cart.delivery_fee_minor - off;
+  const offerLine = off ? choose(language, `Offer (${cart.offer_name}): -${amount(off)}\n`, `অফার (${cart.offer_name}): -${amount(off)}\n`) : '';
   return choose(language,
     `Please review your request:\n${product.name} (${product.variant})\nSKU: ${cart.sku}\n` +
     `Quantity: ${cart.quantity}\nUnit price: ${amount(cart.unit_price_minor)}\n` +
-    `Delivery: ${amount(cart.delivery_fee_minor)}\nTotal: ${amount(total)}\n` +
+    `Delivery: ${amount(cart.delivery_fee_minor)}\n${offerLine}Total: ${amount(total)}\n` +
     `Payment: cash on delivery\nName: ${state.customer.name}\nPhone: ${state.customer.phone}\n` +
     `Address: ${state.customer.address}\n` +
     (mode === 'chat' ? 'Reply "yes" to send this order request to the seller, or tell me what to change. '
@@ -243,7 +254,7 @@ export function summary(state, product, language, mode = 'command') {
     'Seller approval is required. Stock is not reserved and no payment is taken here.',
     `আপনার অনুরোধটি যাচাই করুন:\n${product.name} (${product.variant})\nSKU: ${cart.sku}\n` +
     `পরিমাণ: ${cart.quantity}\nএকক মূল্য: ${amount(cart.unit_price_minor)}\n` +
-    `ডেলিভারি: ${amount(cart.delivery_fee_minor)}\nমোট: ${amount(total)}\n` +
+    `ডেলিভারি: ${amount(cart.delivery_fee_minor)}\n${offerLine}মোট: ${amount(total)}\n` +
     `পেমেন্ট: ক্যাশ অন ডেলিভারি\nনাম: ${state.customer.name}\nফোন: ${state.customer.phone}\n` +
     `ঠিকানা: ${state.customer.address}\n` +
     (mode === 'chat' ? 'অর্ডারের অনুরোধ বিক্রেতার কাছে পাঠাতে "হ্যাঁ" লিখুন, অথবা কী বদলাতে হবে বলুন। '
@@ -252,11 +263,41 @@ export function summary(state, product, language, mode = 'command') {
   );
 }
 
+/**
+ * The cart with today's database price, delivery fee and the best offer it qualifies for
+ * (cart.code is a coupon the customer gave). Used by the rule bot and the AI moderator.
+ */
+export function priceCart(cart, product, tenant, offers = [], now = Date.now()) {
+  const q = quote({ offers, sku: product.sku, unit_price_minor: product.price_minor, quantity: cart.quantity,
+    delivery_fee_minor: tenant.delivery_fee_minor, code: cart.code, now });
+  return { ...cart, unit_price_minor: product.price_minor, delivery_fee_minor: tenant.delivery_fee_minor,
+    discount_minor: q.discount_minor, delivery_discount_minor: q.delivery_discount_minor, offer_name: q.offer_name };
+}
+export const sameQuote = (a, b) => ['unit_price_minor', 'delivery_fee_minor', 'discount_minor', 'delivery_discount_minor']
+  .every(key => (a[key] || 0) === (b[key] || 0));
+/** The order action, with the amounts the database checks again before saving. */
+export const orderAction = (cart, customer) => ({ type: 'create_order', sku: cart.sku, quantity: cart.quantity, customer: { ...customer },
+  unit_price_minor: cart.unit_price_minor, delivery_fee_minor: cart.delivery_fee_minor,
+  code: cart.code || '', discount_minor: cart.discount_minor || 0, delivery_discount_minor: cart.delivery_discount_minor || 0 });
+/** A coupon the customer typed that matches one of the seller's running offers (normalised), or ''. */
+export const knownCode = (offers, code, now = Date.now()) => {
+  const c = normalizeCode(code);
+  return c && offers.some(o => o.code === c && isRunning(o, now)) ? c : '';
+};
+export const OFFER_QUESTION = /\b(?:offers?|discounts?|deals?|sale|chhar|chaar)\b|অফার|ছাড়|ছাড়|ডিসকাউন্ট/iu;
+function offersText(offers, products, language, now) {
+  const list = publicOffers(offers, now).slice(0, 5);
+  if (!list.length) return null;
+  return choose(language, 'Offers running now:\n', 'এখন চলছে এই অফারগুলো:\n') +
+    list.map(o => `• ${describeOffer(o, language, products)}`).join('\n') + '\n' +
+    choose(language, 'The offer price is added automatically when you order.', 'অর্ডার করলে অফারের দাম নিজে থেকেই যোগ হবে।');
+}
+
 export function freshState(language) {
   return { stage: 'browse', language, unknown_count: 0 };
 }
 
-export function advanceConversation({ text, state, products = [], tenant, orders = [], intent = null, replies = {}, rules = [] }) {
+export function advanceConversation({ text, state, products = [], tenant, orders = [], intent = null, replies = {}, rules = [], offers = [], now = Date.now() }) {
   const current = state && STAGES.has(state.stage) ? structuredClone(state) : freshState('en');
   current.language = current.language === 'bn' ? 'bn' : 'en';
   const raw = String(text ?? '').trim();
@@ -270,6 +311,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
   const vars = { shop: tenant?.name ?? '', delivery_fee: amount(tenant?.delivery_fee_minor ?? 0), products: productNames(products) };
   // The seller's own wording when they saved one for this language, else the built-in text.
   const say = (key, extra = {}) => fill(replies?.[key]?.[language] || DEFAULT_REPLIES[key][language], { ...vars, ...extra });
+  const list = items => listItems(items, language, offers, now);
 
   if (/^\/lang(?:\s|$)/i.test(command)) {
     const match = /^\/lang\s+(bn|en)$/i.exec(command);
@@ -288,16 +330,31 @@ export function advanceConversation({ text, state, products = [], tenant, orders
   };
   if (/^\/help$/i.test(command)) return answer(help(language));
   if (/^\/catalog$/i.test(command)) return answer(
-    listItems(products.slice(0, 30), language) + '\n' +
+    list(products.slice(0, 30)) + '\n' +
     choose(language, 'To choose a specific variant: /buy SKU 1. A catalogue listing does not reserve stock.', 'নির্দিষ্ট ভ্যারিয়েন্ট নিতে লিখুন: /buy SKU 1। তালিকা দেখলে পণ্য সংরক্ষিত হয় না।')
   );
   if (/^\/orders$/i.test(command)) return answer(orders.length
     ? orders.slice(-10).map(order => `${order.id} | ${order.sku} × ${order.quantity} | ${amount(order.total_minor)} | ${order.status}`).join('\n')
     : choose(language, 'There are no order requests in this conversation.', 'এই কথোপকথনে কোনো অর্ডারের অনুরোধ নেই।'));
 
+  if (/^\/code(?:\s|$)/i.test(command)) {
+    const code = knownCode(offers, command.slice(5), now);
+    if (!code) return answer(choose(language, 'That coupon code is not valid right now.', 'এই কুপন কোডটি এখন চালু নেই।'));
+    current.code = code;
+    if (current.cart) current.cart.code = code;
+    if (current.stage === 'confirm') {
+      const product = products.find(item => item.sku === current.cart.sku);
+      if (product) {
+        current.cart = priceCart(current.cart, product, tenant, offers, now);
+        return answer(choose(language, 'Coupon added.\n', 'কুপন যোগ হয়েছে।\n') + summary(current, product, language));
+      }
+    }
+    return answer(choose(language, 'Coupon saved. It is used in your order total if the order qualifies.', 'কুপন রাখা হয়েছে। অর্ডারটি শর্ত পূরণ করলে মোট দামে ছাড় যোগ হবে।'));
+  }
+
   if (/^\/buy(?:\s|$)/i.test(command)) {
     if (current.stage !== 'browse') return answer(choose(language, 'Finish the current draft or send /cancel before starting another.', 'নতুন অনুরোধের আগে বর্তমান খসড়া শেষ করুন অথবা /cancel লিখুন।'));
-    const match = /^\/buy\s+([A-Z0-9_-]{1,40})(?:\s+(\d{1,5}))?$/i.exec(command);
+    const match = /^\/buy\s+([A-Z0-9_-]{1,40})(?:\s+(\d{1,5}))?(?:\s+([A-Z0-9_-]{3,20}))?$/i.exec(command);
     const quantity = match ? Number(match[2] ?? 1) : 0;
     if (!match || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > MAX_QUANTITY) return answer(choose(language,
       `Use /buy SKU quantity, with a whole quantity from 1 to ${MAX_QUANTITY}. Example: /buy TSHIRT-BLK-M 1`,
@@ -308,12 +365,16 @@ export function advanceConversation({ text, state, products = [], tenant, orders
     if (product.stock < quantity) return answer(choose(language,
       product.stock > 0 ? `Sorry, we do not have ${quantity} of ${product.sku} available right now. Please choose a smaller quantity or send /human to ask the seller.` : `Sorry, ${product.sku} is out of stock right now. Send /human to ask the seller when it will be back.`,
       product.stock > 0 ? `দুঃখিত, এই মুহূর্তে ${product.sku} ${quantity}টি নেই। কম পরিমাণ বাছুন অথবা বিক্রেতাকে জিজ্ঞেস করতে /human লিখুন।` : `দুঃখিত, ${product.sku} এখন স্টকে নেই। কবে আসবে জানতে /human লিখুন।`));
-    current.cart = { sku: product.sku, quantity, unit_price_minor: product.price_minor, delivery_fee_minor: tenant.delivery_fee_minor };
+    if (match[3] && !knownCode(offers, match[3], now)) return answer(choose(language, 'That coupon code is not valid right now. Send the /buy command again without it, or check the code.', 'এই কুপন কোডটি এখন চালু নেই। কোড ছাড়া আবার /buy লিখুন, অথবা কোডটি দেখে নিন।'));
+    const code = knownCode(offers, match[3], now) || knownCode(offers, current.code, now);
+    current.cart = priceCart({ sku: product.sku, quantity, code }, product, tenant, offers, now);
     current.customer = {};
     current.stage = 'name';
+    const c = current.cart, off = c.discount_minor + c.delivery_discount_minor;
+    const offerNote = off ? choose(language, ` Offer (${c.offer_name}): -${amount(off)}.`, ` অফার (${c.offer_name}): -${amount(off)}।`) : '';
     return answer(choose(language,
-      `${product.name} (${product.variant}), quantity ${quantity}. Unit price: ${amount(product.price_minor)}; delivery: ${amount(tenant.delivery_fee_minor)}.\nWhat name should the seller use for this order request? You can send /cancel at any time.`,
-      `${product.name} (${product.variant}), পরিমাণ ${quantity}। একক মূল্য: ${amount(product.price_minor)}; ডেলিভারি: ${amount(tenant.delivery_fee_minor)}।\nঅর্ডারের অনুরোধে কোন নাম ব্যবহার করবেন? যেকোনো সময় /cancel লিখতে পারেন।`));
+      `${product.name} (${product.variant}), quantity ${quantity}. Unit price: ${amount(product.price_minor)}; delivery: ${amount(tenant.delivery_fee_minor)}.${offerNote}\nWhat name should the seller use for this order request? You can send /cancel at any time.`,
+      `${product.name} (${product.variant}), পরিমাণ ${quantity}। একক মূল্য: ${amount(product.price_minor)}; ডেলিভারি: ${amount(tenant.delivery_fee_minor)}।${offerNote}\nঅর্ডারের অনুরোধে কোন নাম ব্যবহার করবেন? যেকোনো সময় /cancel লিখতে পারেন।`));
   }
 
   if (current.stage === 'name') {
@@ -342,8 +403,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
       reply: choose(language, 'That quantity is no longer available. The draft has been cleared. Please use /catalog or /human.', 'এই পরিমাণ পণ্য এখন আর নেই। খসড়া মুছে দেওয়া হয়েছে। /catalog অথবা /human লিখুন।'),
       state: freshState(language),
     };
-    current.cart.unit_price_minor = product.price_minor;
-    current.cart.delivery_fee_minor = tenant.delivery_fee_minor;
+    current.cart = priceCart(current.cart, product, tenant, offers, now);
     current.stage = 'confirm';
     return answer(summary(current, product, language));
   }
@@ -356,22 +416,26 @@ export function advanceConversation({ text, state, products = [], tenant, orders
       reply: choose(language, 'That quantity is no longer available. No order request was submitted. Please use /catalog or /human.', 'এই পরিমাণ পণ্য এখন আর নেই। অর্ডারের অনুরোধ জমা হয়নি। /catalog অথবা /human লিখুন।'),
       state: freshState(language),
     };
-    if (product.price_minor !== current.cart.unit_price_minor || tenant.delivery_fee_minor !== current.cart.delivery_fee_minor) {
-      current.cart.unit_price_minor = product.price_minor;
-      current.cart.delivery_fee_minor = tenant.delivery_fee_minor;
-      return answer(choose(language, 'The price or delivery fee changed. Review the updated amount and confirm again.\n', 'মূল্য অথবা ডেলিভারি খরচ বদলেছে। নতুন মোট যাচাই করে আবার নিশ্চিত করুন।\n') + summary(current, product, language));
+    const fresh = priceCart(current.cart, product, tenant, offers, now);
+    if (!sameQuote(fresh, current.cart)) {
+      current.cart = fresh;
+      return answer(choose(language, 'The price, delivery fee or offer changed. Review the updated amount and confirm again.\n', 'মূল্য, ডেলিভারি খরচ অথবা অফার বদলেছে। নতুন মোট যাচাই করে আবার নিশ্চিত করুন।\n') + summary(current, product, language));
     }
     return {
       reply: choose(language,
         'Your order request has been submitted. Seller confirmation is pending. Stock is not reserved, and no payment has been taken. Use /orders to check its status.',
         'আপনার অর্ডারের অনুরোধ জমা হয়েছে। বিক্রেতার অনুমোদন বাকি আছে। পণ্য সংরক্ষিত হয়নি এবং কোনো পেমেন্ট নেওয়া হয়নি। অবস্থা জানতে /orders লিখুন।'),
       state: freshState(language),
-      action: { type: 'create_order', sku: current.cart.sku, quantity: current.cart.quantity,
-        customer: { ...current.customer }, unit_price_minor: product.price_minor, delivery_fee_minor: tenant.delivery_fee_minor },
+      action: orderAction(current.cart, current.customer),
     };
   }
 
   if (raw.startsWith('/')) return answer(choose(language, 'That command is not available here. Use /help for commands.', 'এই কমান্ডটি এখানে নেই। কমান্ড দেখতে /help লিখুন।'));
+  // While the seller runs offers, an offer question gets the offers themselves (worded by the code).
+  if (OFFER_QUESTION.test(raw)) {
+    const text = offersText(offers, products, language, now);
+    if (text) { current.unknown_count = 0; return answer(text); }
+  }
   // The seller's keyword rules come before every built-in reply, so the seller decides what is said.
   const rule = matchRule(raw, rules);
   if (rule) {
@@ -403,7 +467,7 @@ export function advanceConversation({ text, state, products = [], tenant, orders
     const order = Array.isArray(intent.skus) ? intent.skus : [];
     const picked = order.map(sku => products.find(product => product.sku === sku)).filter(Boolean).slice(0, 5);
     current.unknown_count = 0;
-    return answer(picked.length ? `${intent.answer}\n${listItems(picked, language)}\n${buyHint}` : intent.answer);
+    return answer(picked.length ? `${intent.answer}\n${list(picked)}\n${buyHint}` : intent.answer);
   }
 
   const local = lexicalMatches(raw, products);
@@ -415,13 +479,13 @@ export function advanceConversation({ text, state, products = [], tenant, orders
     return answer(choose(language,
       'These catalogue items may match. Check the exact colour and size before choosing:\n',
       'ক্যাটালগের এই পণ্যগুলো মিলতে পারে। বাছার আগে সঠিক রং ও মাপ যাচাই করুন:\n') +
-      listItems(matches, language) + '\n' + buyHint);
+      list(matches) + '\n' + buyHint);
   }
 
   const requestedAttribute = [...COLOURS, ...SIZES].some(group => group.some(word => new Set(words(raw)).has(word)));
   if (requestedAttribute && products.length) return answer(choose(language,
     'I could not verify that requested colour/size combination. These are available catalogue alternatives; none is an exact-match promise:\n',
-    'আপনার চাওয়া রং ও মাপের সমন্বয়টি যাচাই করা যায়নি। নিচে ক্যাটালগের বিকল্পগুলো আছে; এগুলোকে হুবহু মিল বলা হচ্ছে না:\n') + listItems(products.slice(0, 5), language));
+    'আপনার চাওয়া রং ও মাপের সমন্বয়টি যাচাই করা যায়নি। নিচে ক্যাটালগের বিকল্পগুলো আছে; এগুলোকে হুবহু মিল বলা হচ্ছে না:\n') + list(products.slice(0, 5)));
 
   // One unknown message gets a hint; a second one in a row goes to the seller.
   current.unknown_count = (Number.isSafeInteger(current.unknown_count) ? current.unknown_count : 0) + 1;

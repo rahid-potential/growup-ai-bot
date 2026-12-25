@@ -458,3 +458,57 @@ test('captcha is off without both keys; sign-ups from one address are limited', 
   }
   assert.deepEqual(statuses, [...Array(10).fill(200), 429]);
 });
+
+test('seller offers: only the seller manages them; orders get the offer and the database re-checks the discount', async (t) => {
+  const f = await portalFixture(t);
+  const seller = (await f.call('/auth/register', { body: { name: 'Offer Shop', email: 'offer@shop.example', password: 'seller-password-1' } })).cookie;
+  const other = (await f.call('/auth/register', { body: { name: 'Other Shop', email: 'other-offer@shop.example', password: 'seller-password-1' } })).cookie;
+  assert.equal((await f.call('/api/products', { cookie: seller, body: { sku: 'TEE-1', name: 'Tee', variant: 'M', price_minor: 50000, stock: 5, keywords: ['tee'] } })).status, 201);
+  const now = Date.now();
+  const eid = { name: 'Eid Offer', kind: 'percent', value: 10, skus: [], min_order_minor: 0, code: '', starts_at: now - 60000, ends_at: now + 86400000, active: true };
+
+  assert.equal((await f.call('/portal/offers', { body: eid })).status, 401);
+  for (const [bad, error] of [[{ value: 95 }, /1 to 90/], [{ kind: 'amount', value: 50 }, /at least 1 taka/], [{ ends_at: now - 120000 }, /end after it starts|already past/],
+    [{ skus: ['NOPE'] }, /catalogue/], [{ code: 'a b' }, /Coupon code/], [{ name: 'x' }, /offer name/i], [{ ends_at: now + 400 * 86400000 }, /one year/]]) {
+    const r = await f.call('/portal/offers', { cookie: seller, body: { ...eid, ...bad } });
+    assert.equal(r.status, 400, JSON.stringify(bad)); assert.match(r.json.error, error);
+  }
+  const created = await f.call('/portal/offers', { cookie: seller, body: eid });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const id = created.json.offer.id;
+  assert.equal((await f.call('/portal/offers', { cookie: seller, body: { ...eid, name: 'VIP', code: 'vip20', value: 20 } })).json.offer.code, 'VIP20');
+  assert.equal((await f.call('/portal/offers', { cookie: seller, body: { ...eid, name: 'VIP 2', code: 'VIP20' } })).status, 409, 'codes are unique per shop');
+  // Another seller cannot see, change or delete them.
+  assert.equal((await f.call('/portal/offers', { cookie: other })).json.offers.length, 0);
+  assert.equal((await f.call(`/portal/offers/${id}`, { cookie: other, body: { ...eid, value: 90 } })).status, 404);
+  assert.equal((await f.call(`/portal/offers/${id}`, { cookie: other, method: 'DELETE' })).status, 404);
+  const list = await f.call('/portal/offers', { cookie: seller });
+  assert.equal(list.json.offers.length, 2); assert.equal(list.json.products[0].sku, 'TEE-1');
+
+  // A customer orders through the rule-based bot with the coupon: the order is saved with the discount.
+  let r = await f.call('/portal/messenger/test', { cookie: seller, body: { text: '/catalog' } });
+  assert.match(r.json.reply, /BDT 500\.00 → BDT 450\.00 \(Eid Offer\)/);
+  const sender = r.json.sender_id;
+  for (const text of ['/buy TEE-1 2 VIP20', 'Karim Ahmed', '01712345678', 'House 1, Road 2, Mirpur, Dhaka']) {
+    r = await f.call('/portal/messenger/test', { cookie: seller, body: { text, sender_id: sender } });
+  }
+  assert.match(r.json.reply, /Offer \(VIP\): -BDT 200\.00/);
+  r = await f.call('/portal/messenger/test', { cookie: seller, body: { text: '/confirm', sender_id: sender } });
+  assert.match(r.json.reply, /submitted/);
+  const [order] = (await f.call('/api/orders', { cookie: seller })).json.orders;
+  assert.deepEqual([order.offer_name, Number(order.discount_minor), Number(order.total_minor)], ['VIP', 20000, 100000 + Number(order.delivery_fee_minor) - 20000]);
+
+  // A forged order action with a bigger discount is refused by the database.
+  const store = f.portal.core.store;
+  const tenantId = order.tenant_id, conversationId = order.conversation_id;
+  const forged = { type: 'create_order', sku: 'TEE-1', quantity: 1, customer: { name: 'Karim Ahmed', phone: '01712345678', address: 'House 1, Road 2, Mirpur, Dhaka' },
+    unit_price_minor: 50000, delivery_fee_minor: Number(order.delivery_fee_minor), code: '', discount_minor: 40000, delivery_discount_minor: 0 };
+  await assert.rejects(store.createOrderRequest(tenantId, conversationId, forged), { status: 409 });
+  // Once the seller turns the offer off, the same discount is refused too.
+  const { id: _id, ...eidSaved } = list.json.offers.find(o => o.id === id);
+  assert.equal((await f.call(`/portal/offers/${id}`, { cookie: seller, body: { ...eidSaved, active: false } })).json.offer.active, false);
+  await assert.rejects(store.createOrderRequest(tenantId, conversationId, { ...forged, discount_minor: 5000 }), { status: 409 });
+  assert.equal((await store.createOrderRequest(tenantId, conversationId, { ...forged, discount_minor: 0 })).discount_minor, 0);
+  assert.equal((await f.call(`/portal/offers/${id}`, { cookie: seller, method: 'DELETE' })).status, 200);
+  assert.equal((await f.call('/portal/offers', { cookie: seller })).json.offers.length, 1);
+});

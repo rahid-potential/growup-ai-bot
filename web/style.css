@@ -344,3 +344,12 @@ td.wrapcell { white-space: normal; min-width: 170px; max-width: 260px }
 /* "I am human" check (Cloudflare Turnstile) */
 .captcha { margin: 14px 0 4px; min-height: 0; }
 .captcha:empty { margin: 0; }
+
+/* Offers */
+.pill-running { background: #dcf5ea; color: #087f62 }
+.pill-scheduled { background: #fff3d1; color: #8a5a00 }
+.pill-ended, .pill-off { background: #eceff1; color: #4a5a54 }
+.offerproducts { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin: 14px 0 }
+.offerproducts legend { font-weight: 600; padding: 0 6px }
+.offerlist { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 4px 16px; margin-top: 8px; max-height: 280px; overflow: auto }
+[hidden] { display: none !important }

@@ -55,6 +55,7 @@ Other customer commands:
 |---|---|
 | `/catalog` | Lists products with exact SKU, variant, price and available stock |
 | `/buy SKU 2` | Starts a request for a specific variant and quantity |
+| `/code EID10` | Uses a seller's coupon code for the order |
 | `/confirm` | Submits the reviewed request to the seller |
 | `/orders` | Shows requests belonging to this conversation |
 | `/human` | Pauses automated replies for seller assistance |

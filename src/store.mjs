@@ -4,14 +4,15 @@ import { AppError, createVault, cleanText, hash, newToken, objectKeys, validProd
 import { DAY_MS, DHAKA_OFFSET_MS, PLAN_DAYS, PLANS, dhakaDate, usageMonth } from './plans.mjs';
 import { DEFAULT_RULES } from './engine.mjs';
 import { PROVIDERS, normalizeModel, validModel } from './ai-providers.mjs';
+import { MAX_OFFERS, OFFER_KINDS, normalizeCode, quote, validCode } from './offers.mjs';
 
 const TABLES = ['metadata', 'tenants', 'products', 'conversations', 'messages', 'events', 'orders', 'audit',
   'messenger_links', 'inbox', 'outbox', 'subscriptions', 'payments', 'product_images', 'portal_accounts', 'portal_sessions',
   'portal_simulator', 'bot_replies', 'bot_rules', 'payment_methods', 'password_resets',
-  'messenger_pages', 'messenger_connects', 'ai_providers', 'bot_settings', 'plans', 'plan_versions', 'inquiries'];
+  'messenger_pages', 'messenger_connects', 'ai_providers', 'bot_settings', 'plans', 'plan_versions', 'inquiries', 'offers'];
 
 // Bump when SCHEMA_SQL/LOCKDOWN_SQL change; a database already at this version skips setup (fast cold starts).
-const SCHEMA_VERSION = '10';
+const SCHEMA_VERSION = '11';
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -174,6 +175,16 @@ const SCHEMA_SQL = `
     status TEXT NOT NULL CHECK(status IN ('new','replied','closed')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS inquiries_status ON inquiries(status,created_at);
+  CREATE TABLE IF NOT EXISTS offers (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('percent','amount','free_delivery')), value INTEGER NOT NULL CHECK(value >= 0),
+    skus TEXT NOT NULL, min_order_minor BIGINT NOT NULL DEFAULT 0 CHECK(min_order_minor >= 0), code TEXT,
+    starts_at BIGINT NOT NULL, ends_at BIGINT NOT NULL, active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(tenant_id, code)
+  );
+  CREATE INDEX IF NOT EXISTS offers_tenant ON offers(tenant_id, ends_at);
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS offer_name TEXT NOT NULL DEFAULT '';
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_minor BIGINT NOT NULL DEFAULT 0;
   CREATE INDEX IF NOT EXISTS messages_conversation ON messages(tenant_id,conversation_id,seq);
   CREATE INDEX IF NOT EXISTS orders_tenant ON orders(tenant_id,created_at);
   CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(tenant_id,created_at);
@@ -473,15 +484,22 @@ export async function createStore(database = {}, dataKey) {
       const quantity = action.quantity;
       if (!p || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 20 || !p.available || p.stock < quantity) throw new AppError(409, 'Product no longer available');
       if (p.price_minor !== action.unit_price_minor || tenant.delivery_fee_minor !== action.delivery_fee_minor) throw new AppError(409, 'Quote changed; review your order again');
+      // The offer is worked out again from the seller's saved offers: the customer gets exactly what they were shown, or nothing is ordered.
+      const q = quote({ offers: await api.listOffers(tenantId), sku: p.sku, unit_price_minor: p.price_minor, quantity,
+        delivery_fee_minor: tenant.delivery_fee_minor, code: action.code });
+      if (q.discount_minor !== (action.discount_minor ?? 0) || q.delivery_discount_minor !== (action.delivery_discount_minor ?? 0)) {
+        throw new AppError(409, 'Quote changed; review your order again');
+      }
       const customer = action.customer;
       cleanText(customer?.name, 'customer name', 2, 100);
       cleanText(customer?.address, 'delivery address', 8, 500);
       if (typeof customer?.phone !== 'string' || !/^(?:\+?88)?01[3-9]\d{8}$/.test(customer.phone)) throw new AppError(400, 'Invalid phone');
-      const id = randomUUID(), total = p.price_minor * quantity + tenant.delivery_fee_minor;
+      const id = randomUUID();
       await db.run(`INSERT INTO orders(id,tenant_id,conversation_id,sku,product_name,product_variant,quantity,unit_price_minor,
-        delivery_fee_minor,total_minor,customer_enc,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [id, tenantId, conversationId, p.sku, p.name, p.variant, quantity, p.price_minor, tenant.delivery_fee_minor, total,
-        vault.seal(customer, `order:${tenantId}:${id}`), 'pending_seller_confirmation', at()]);
+        delivery_fee_minor,total_minor,customer_enc,status,created_at,offer_name,discount_minor) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [id, tenantId, conversationId, p.sku, p.name, p.variant, quantity, p.price_minor, tenant.delivery_fee_minor, q.total_minor,
+        vault.seal(customer, `order:${tenantId}:${id}`), 'pending_seller_confirmation', at(), q.offer_name,
+        q.discount_minor + q.delivery_discount_minor]);
       await api.audit(tenantId, 'order_requested', id);
       return api.getOrder(tenantId, id);
     },
@@ -891,6 +909,61 @@ export async function createStore(database = {}, dataKey) {
       const r = await db.one('SELECT * FROM ai_providers WHERE provider=?', [provider]);
       if (!r?.key_enc) throw new AppError(400, 'Save an API key first');
       return { provider, apiKey: vault.open(r.key_enc, `ai-key:${provider}`), model: r.model || PROVIDERS[provider].defaultModel };
+    },
+
+    // ---- Seller offers (discounts the code applies; see src/offers.mjs) ----
+    async listOffers(tenantId) {
+      return (await db.all('SELECT * FROM offers WHERE tenant_id=? ORDER BY starts_at DESC, created_at DESC LIMIT 100', [tenantId])).map(o => ({
+        id: o.id, name: o.name, kind: o.kind, value: Number(o.value), skus: JSON.parse(o.skus), min_order_minor: Number(o.min_order_minor),
+        code: o.code || '', starts_at: Number(o.starts_at), ends_at: Number(o.ends_at), active: Boolean(o.active),
+      }));
+    },
+    /** Creates an offer, or changes one when id is given. Amounts are in paisa, times in ms. */
+    async saveOffer(tenantId, input, id = null) {
+      objectKeys(input, ['name', 'kind', 'value', 'skus', 'min_order_minor', 'code', 'starts_at', 'ends_at', 'active']);
+      const name = cleanText(String(input.name ?? ''), 'offer name', 2, 60);
+      const kind = input.kind;
+      if (!OFFER_KINDS.includes(kind)) throw new AppError(400, 'Choose what the offer gives');
+      const value = kind === 'free_delivery' ? 0 : input.value;
+      if (kind === 'percent' && !(Number.isSafeInteger(value) && value >= 1 && value <= 90)) throw new AppError(400, 'Percent off must be a whole number from 1 to 90');
+      if (kind === 'amount' && !(Number.isSafeInteger(value) && value >= 100 && value <= 10_000_000)) throw new AppError(400, 'Taka off must be at least 1 taka');
+      const minOrder = input.min_order_minor ?? 0;
+      if (!Number.isSafeInteger(minOrder) || minOrder < 0 || minOrder > 100_000_000) throw new AppError(400, 'Invalid minimum order');
+      const code = normalizeCode(input.code);
+      if (code && !validCode(code)) throw new AppError(400, 'Coupon code: 3-20 letters, numbers, - or _');
+      const { starts_at: starts, ends_at: ends } = input;
+      if (!Number.isSafeInteger(starts) || !Number.isSafeInteger(ends) || ends <= starts) throw new AppError(400, 'The offer must end after it starts');
+      if (ends - starts > 366 * DAY_MS) throw new AppError(400, 'An offer can run for at most one year');
+      if (!id && ends <= Date.now()) throw new AppError(400, 'The end time is already past');
+      if (input.active !== undefined && typeof input.active !== 'boolean') throw new AppError(400, 'Invalid switch');
+      const products = new Set((await api.listProducts(tenantId)).map(p => p.sku));
+      const skus = input.skus ?? [];
+      if (!Array.isArray(skus) || skus.length > 200 || skus.some(s => typeof s !== 'string' || !products.has(s))) throw new AppError(400, 'Choose products from your catalogue');
+      const values = [name, kind, value, JSON.stringify([...new Set(skus)]), minOrder, code || null, starts, ends, input.active ?? true, at()];
+      return db.transaction(async () => {
+        await db.lock(`offers:${tenantId}`);
+        if (code && await db.one('SELECT 1 AS x FROM offers WHERE tenant_id=? AND code=? AND id<>?', [tenantId, code, id || ''])) {
+          throw new AppError(409, 'Another offer already uses this coupon code');
+        }
+        if (id) {
+          const changed = await db.run(`UPDATE offers SET name=?,kind=?,value=?,skus=?,min_order_minor=?,code=?,starts_at=?,ends_at=?,active=?,updated_at=?
+            WHERE tenant_id=? AND id=?`, [...values, tenantId, id]);
+          if (!changed) throw new AppError(404, 'Offer not found');
+        } else {
+          if (Number((await db.one('SELECT COUNT(*) AS n FROM offers WHERE tenant_id=?', [tenantId])).n) >= MAX_OFFERS) {
+            throw new AppError(409, `At most ${MAX_OFFERS} offers. Delete old ones first.`);
+          }
+          id = randomUUID();
+          await db.run(`INSERT INTO offers(name,kind,value,skus,min_order_minor,code,starts_at,ends_at,active,updated_at,id,tenant_id,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, [...values, id, tenantId, at()]);
+        }
+        await api.audit(tenantId, 'offer_saved', id);
+        return (await api.listOffers(tenantId)).find(o => o.id === id);
+      });
+    },
+    async deleteOffer(tenantId, id) {
+      if (!await db.run('DELETE FROM offers WHERE tenant_id=? AND id=?', [tenantId, id])) throw new AppError(404, 'Offer not found');
+      await api.audit(tenantId, 'offer_deleted', id);
     },
 
     // ---- Per-shop bot settings ----

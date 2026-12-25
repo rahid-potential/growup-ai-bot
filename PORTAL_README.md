@@ -99,6 +99,15 @@ Try it in **Channels → Test Messenger** or the Bot playground; no Facebook Pag
 
 When the AI is off, the rule bot still answers "ami ekta product khujchilam" with "Which product are you looking for? We have: …" (the editable `ask_product` reply).
 
+## Offers (discounts, coupon codes, free delivery)
+Sellers open **Offers** to run a discount: a percent off each item, taka off each item, or free delivery, on all products or chosen ones, with an optional minimum order, a start and end time (Dhaka time) and an optional coupon code. Offers start and stop on their own.
+
+- Without a code, every customer gets the offer. Catalogue lists show `BDT 650.00 → BDT 585.00 (Eid Offer)`, and a customer who asks about offers ("offer ache?") is told about the running ones.
+- With a code, only customers who give it get the offer: in chat to the AI, or with `/code EID10` (or `/buy SKU 2 EID10`). The bot never tells anyone a code.
+- One offer per order: the one that saves the customer the most. The order summary shows it as its own line, and the seller's Orders page shows the offer and the amount off.
+
+**Who works out the price.** All offer maths is in `src/offers.mjs`. The AI moderator only sees the results of its tools (`get_offers`, `apply_coupon`, the offer price in product search and the cart). It may use words like "offer" or "discount" only when a tool result in that turn showed a real offer, and every amount it writes must still come from a tool. When the order is saved, the database works out the offer again from the seller's saved offers; if the discount does not match (for example, the offer ended or was turned off), nothing is ordered and the customer is shown the new total. Bargaining for a lower price is still passed to the seller.
+
 ## Product status and delete
 Products → **Mark unavailable / Mark available** sets the Status column. An unavailable product is shown to customers as "Unavailable" and `/buy` answers that it is not available right now, even when it still has stock; a customer already in checkout cannot submit it. Claude also treats it as not available.
 

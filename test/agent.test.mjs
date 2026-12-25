@@ -72,7 +72,8 @@ test('a natural conversation becomes an order request with database prices, and 
   fake = fakeClaude(turn([['place_order', {}]], 'Dhonnobad!'));
   r = await chat(fake.provider, 'haa', state, history);
   assert.deepEqual(r.action, { type: 'create_order', sku: 'TSHIRT-BLK-M', quantity: 2,
-    customer: { name: 'Rahim Uddin', phone: '01712345678', address: 'House 5, Road 3, Dhanmondi, Dhaka' }, unit_price_minor: 65000, delivery_fee_minor: 6000 });
+    customer: { name: 'Rahim Uddin', phone: '01712345678', address: 'House 5, Road 3, Dhanmondi, Dhaka' }, unit_price_minor: 65000, delivery_fee_minor: 6000,
+    code: '', discount_minor: 0, delivery_discount_minor: 0 });
   assert.match(r.reply, /sent to the seller/);
   assert.equal(r.state.cart, undefined, 'the draft is cleared after sending');
 });

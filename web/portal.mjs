@@ -434,6 +434,15 @@ export async function createPortal(env = process.env, { database, mailer, graphF
       return send(res, 200, { ...(await store.botSettings(a.tenant)), providers, ai_ready: health.ai_enabled });
     }
     if (path === '/portal/ai' && method === 'POST') return send(res, 200, await store.saveBotSettings(a.tenant, body));
+    // Offers: the seller's discounts. The bot and the AI apply them through src/offers.mjs.
+    if (path === '/portal/offers' && method === 'GET') {
+      const products = (await store.listProducts(a.tenant)).map(p => ({ sku: p.sku, name: p.name, variant: p.variant, price_minor: p.price_minor }));
+      return send(res, 200, { offers: await store.listOffers(a.tenant), products, now: Date.now() });
+    }
+    if (path === '/portal/offers' && method === 'POST') return send(res, 201, { offer: await store.saveOffer(a.tenant, body) });
+    const offerId = /^\/portal\/offers\/([0-9a-f-]{36})$/.exec(path)?.[1];
+    if (offerId && method === 'POST') return send(res, 200, { offer: await store.saveOffer(a.tenant, body, offerId) });
+    if (offerId && method === 'DELETE') { await store.deleteOffer(a.tenant, offerId); return send(res, 200, { status: 'deleted' }); }
     if (path === '/portal/subscription' && method === 'GET') {
       const payments = (await store.listPayments({ tenantId: a.tenant })).map(p => ({ ...p, sender: maskPhone(p.sender) }));
       const methods = (await store.listPaymentMethods({ activeOnly: true })).map(({ active, created_at, ...m }) => m);

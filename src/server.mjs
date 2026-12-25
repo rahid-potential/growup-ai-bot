@@ -130,7 +130,7 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
             moderated = await runModerator({ text, state: initial.state, products: await store.listProducts(tenantId),
               tenant: await store.tenant(tenantId), orders: await store.customerOrders(tenantId, conversationId),
               replies: await store.botReplies(tenantId), rules, history: (await store.messages(tenantId, conversationId)).slice(-20),
-              instructions: settings.instructions, providers, log: aiLog });
+              instructions: settings.instructions, providers, offers: await store.listOffers(tenantId), log: aiLog });
           } finally { activeAi--; }
           if (moderated && !(await store.recordAiReply(tenantId))) moderated = null;
         } catch { moderated = null; }
@@ -162,7 +162,7 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
           ? { reply: moderated.reply, state: moderated.state, action: moderated.action }
           : advanceConversation({ text, state, products: catalogue,
             tenant: await store.tenant(tenantId), orders: await store.customerOrders(tenantId, conversationId), intent,
-            replies: await store.botReplies(tenantId), rules: await store.botRules(tenantId) });
+            replies: await store.botReplies(tenantId), rules: await store.botRules(tenantId), offers: await store.listOffers(tenantId) });
         // A summary approves only the very next message; any other turn in between clears it.
         if (!useModerator && result.state) delete result.state.summary_hash;
         let orderId;
@@ -172,10 +172,10 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
             orderId = (await store.createOrderRequest(tenantId, conversationId, result.action)).id;
           } catch (error) {
             // The database re-checks price and stock; if they changed, nothing is ordered.
-            if (!useModerator || error?.status !== 409) throw error;
+            if (error?.status !== 409) throw error;
             result = { reply: result.state.language === 'bn'
-              ? 'দুঃখিত, এইমাত্র দাম বা স্টক বদলেছে, তাই অর্ডারের অনুরোধ পাঠানো হয়নি। আবার পণ্যটি বলুন, আমি নতুন হিসাব দেখাব।'
-              : 'Sorry, the price or stock changed just now, so the order request was not sent. Tell me the product again and I will show the new total.',
+              ? 'দুঃখিত, এইমাত্র দাম, অফার বা স্টক বদলেছে, তাই অর্ডারের অনুরোধ পাঠানো হয়নি। আবার পণ্যটি বলুন, আমি নতুন হিসাব দেখাব।'
+              : 'Sorry, the price, offer or stock changed just now, so the order request was not sent. Tell me the product again and I will show the new total.',
             state: result.state };
           }
         }
