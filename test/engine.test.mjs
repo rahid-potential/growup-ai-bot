@@ -317,3 +317,20 @@ test('seller-written standard replies replace the defaults per language', () => 
   assert.match(step('hi', { stage: 'browse', language: 'bn' }, { replies }).reply, /^Demo Shop-এ স্বাগতম!/, 'Bangla keeps the default');
   assert.equal(step('ধন্যবাদ', undefined, { replies }).reply, 'অনেক ধন্যবাদ!');
 });
+
+test('CSV import accepts common column names and a Status column, and says which header it found', () => {
+  // The same columns as the Inventory table, with an extra column that is ignored.
+  const csv = 'Product,SKU,Variant,Price (BDT),Qty,Status,Image\r\n' +
+    '"Eid Panjabi, Cotton",PANJABI-BLU-L,Blue / L,"৳1,850",4,Available,\r\n' +
+    'Cotton Chino Pants,CHINO-BEI-32,Beige / 32,৳1350,0,Unavailable,\r\n' +
+    'Plain Tee,TEE-1,M,300,2,,\r\n';
+  const { products, errors, availability } = parseProductCsv(csv);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(products.map(p => [p.sku, p.name, p.price_minor, p.stock]),
+    [['PANJABI-BLU-L', 'Eid Panjabi, Cotton', 185000, 4], ['CHINO-BEI-32', 'Cotton Chino Pants', 135000, 0], ['TEE-1', 'Plain Tee', 30000, 2]]);
+  assert.deepEqual(availability, { 'PANJABI-BLU-L': true, 'CHINO-BEI-32': false }, 'an empty status changes nothing');
+  assert.deepEqual(parseProductCsv('sku,name,variant,price,stock,status\nA-1,Shirt,M,100,1,maybe\n').errors,
+    [{ row: 2, message: 'Status must be Available or Unavailable' }]);
+  assert.throws(() => parseProductCsv('Item code,Colour,Cost\nA-1,Red,100\n'),
+    /missing: name \(or Product\), variant, price, stock \(or Qty\)\. The first row of your file has: Item code, Colour, Cost/);
+});

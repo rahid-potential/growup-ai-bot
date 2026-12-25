@@ -369,10 +369,15 @@ export async function createApp({ database = {}, dataKey, rateLimit = 120, aiEna
         }
         if (url.pathname === '/api/products/import' && req.method === 'POST') {
           const body = objectKeys(parseJson(await readBody(req, 262144)), ['csv']);
-          const { products, errors } = parseProductCsv(body.csv);
+          const { products, errors, availability } = parseProductCsv(body.csv);
           // All-or-nothing: a file with any bad row changes nothing.
           if (errors.length) return send(res, 400, { error: 'CSV has invalid rows; nothing was imported', imported: 0, errors });
-          await store.transaction(async () => { for (const item of products) await store.upsertProduct(owner.id, item); });
+          await store.transaction(async () => {
+            for (const item of products) {
+              await store.upsertProduct(owner.id, item);
+              if (Object.hasOwn(availability, item.sku)) await store.setProductAvailability(owner.id, item.sku, availability[item.sku]);
+            }
+          });
           return send(res, 200, { imported: products.length, errors: [] });
         }
         if (url.pathname === '/api/products') {

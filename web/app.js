@@ -482,7 +482,7 @@ function render() {
     shell(heading('Product catalogue', 'The facts your bot uses to answer customers.') +
       `<div class="card"><div class="row"><h2>Inventory</h2><input class="search" id="search" placeholder="Search products" aria-label="Search products">
       <div class="row"><button class="secondary" id="importcsv">Import CSV</button><input type="file" id="csvfile" accept=".csv,text/csv" hidden><button id="add">+ Add product</button></div></div>
-      <p class="muted">CSV columns: sku,name,variant,price,stock,keywords (price in BDT, keywords separated by ;). See docs/sample-products.csv.</p>
+      <p class="muted">CSV columns: sku, name (or Product), variant, price, stock, and optionally keywords (separated by ;) and status (Available or Unavailable). Price in BDT, e.g. 650 or ৳1,850. Other columns such as Image are ignored. See docs/sample-products.csv.</p>
       <div id="csvresult"></div><div id="rows"></div></div><div id="editor"></div>`);
     const rows = () => {
       const q = $('#search').value.toLowerCase();

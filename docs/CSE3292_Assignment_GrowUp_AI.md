@@ -5,10 +5,12 @@
 - **Student Name:** [Your name]
 - **Student ID:** [Your ID]
 - **Project Title:** GrowUp AI — Bangla/English Shop Chatbot with Seller Portal
-- **Tech Stack Used:** HTML5, CSS3 (Grid + Flexbox), Vanilla JavaScript (`fetch` API), Node.js 22 (built-in `http` server, ES modules), PostgreSQL (Supabase in production, PGlite locally), Claude API for chatbot replies, deployed on Vercel
+- **Tech Stack Used:** HTML5, CSS3 (Grid + Flexbox), Vanilla JavaScript (`fetch` API), Node.js 22 (built-in `http` server, ES modules), PostgreSQL (Supabase in production, PGlite locally), AI replies through Claude, ChatGPT, Gemini or Groq (the admin chooses), Facebook Messenger (Graph API), Gmail SMTP for email, Cloudflare Turnstile captcha, deployed on Vercel
 - **GitHub Project Link:** [github.com/rahid-potential/growup-ai-bot](https://github.com/rahid-potential/growup-ai-bot)
 
-All examples below use the **Products** feature of the seller portal: a seller adds, lists, edits, marks available or unavailable, and deletes products, and the chatbot uses this catalogue to answer customers. Sellers can also rewrite the bot's replies and add keyword replies on the **Bot replies** page.
+All examples below use the **Products** feature of the seller portal: a seller adds, lists, edits, marks available or unavailable, and deletes products, and the chatbot uses this catalogue to answer customers.
+
+Other features of the project: an AI moderator that chats with customers and takes orders (prices always come from the database), seller **Offers** (discounts, coupon codes, free delivery), editable **Bot replies** and keyword replies, a switch to turn all bot replies off or take over one chat, Facebook Page connection, plans and payments, a website contact form whose messages the admin answers by email, and Privacy Policy, Terms and Data Deletion pages.
 
 ---
 
@@ -16,7 +18,7 @@ All examples below use the **Products** feature of the seller portal: a seller a
 
 ### A. File Location in Your Project
 
-`web/index.html` (page shell, line 1) and `web/app.js` (Lines 546–550, function `edit()`, which builds the Add/Edit product form). The app is a single-page app: `index.html` holds an empty `<div id="app">`, and JavaScript renders each screen's HTML into it.
+`web/index.html` (page shell, line 1) and `web/app.js` (Lines 770–786, function `edit()`, which builds the Add/Edit product form). The app is a single-page app: `index.html` holds an empty `<div id="app">`, and JavaScript renders each screen's HTML into it.
 
 ### B. Form Input Fields Used in Your Project
 
@@ -59,7 +61,7 @@ The HTML that `edit()` renders for "+ Add product":
 
 ### A. File Location in Your Project
 
-`web/style.css` (Lines 1–5 colour variables, Lines 34–53 page layout, Lines 77–82 form layout, Lines 157–159 mobile layout)
+`web/style.css` (Lines 1–5 colour variables, Lines 34–50 page layout, Lines 81–82 form layout, Lines 157–158 mobile layout)
 
 ### B. Layout Method Used
 
@@ -99,7 +101,7 @@ header { height: 70px; background: #fff; display: flex; align-items: center;
 
 ### A. File Location in Your Project
 
-`web/app.js` (Lines 17–24 the `api()` fetch helper; Lines 268–280 the Mark unavailable and Delete buttons; Lines 349–394 the Bot replies page; Lines 546–563 the product form `edit()` and its submit handler; Lines 565–576 CSV import)
+`web/app.js` (Lines 19–26 the `api()` fetch helper; Lines 481–510 the Products page with its search, Mark unavailable and Delete buttons; Lines 770–786 the product form `edit()` and its submit handler; Lines 789–800 CSV import)
 
 ### B. What This JavaScript Code Does in the Project
 
@@ -126,13 +128,15 @@ $('#product').onsubmit = async ev => {
     await api('/api/products', { sku: f.sku.toUpperCase(), name: f.name, variant: f.variant,
       price_minor: Math.round(Number(f.price) * 100), stock: Number(f.stock),
       keywords: f.keywords.split(',').map(x => x.trim()).filter(Boolean) });
-    await load(); toast('Product saved');
+    const isNew = !p.sku;
+    await load(); toast(isNew ? 'Product saved. You can now add a picture.' : 'Product saved');
+    if (isNew) edit(products.find(x => x.sku === f.sku.toUpperCase()) || {});
   } catch (err) { toast(err.message); }
 };
 
 $$('[data-delete]').forEach(b => { b.onclick = async () => {
   if (!confirm(`Delete ${b.dataset.delete}? The bot will stop offering it. This cannot be undone.`)) return;
-  try { await api(`/api/products/${encodeURIComponent(b.dataset.delete)}`, undefined, 'DELETE'); await load(); toast('Product deleted'); }
+  try { await api(`/api/products/${encodeURIComponent(b.dataset.delete)}`, undefined, 'DELETE'); $('#editor').innerHTML = ''; await load(); toast('Product deleted'); }
   catch (err) { toast(err.message); }
 }; });
 ```
@@ -143,12 +147,12 @@ $$('[data-delete]').forEach(b => { b.onclick = async () => {
 
 ### A. Controller / Backend File Location
 
-- `src/server.mjs` (Lines 266–281): request handlers for the product routes
-- `src/store.mjs` (Lines 212–252): database functions that run the SQL
+- `src/server.mjs` (Lines 383–396): request handlers for the product routes
+- `src/store.mjs` (Lines 371–409): database functions that run the SQL
 
 ### B. Database Table Name
 
-Table **`products`** in PostgreSQL (Supabase), defined in `src/store.mjs` Lines 19–24 and 106–107, with columns `tenant_id`, `sku`, `name`, `variant`, `price_minor`, `stock`, `keywords`, `available` (the seller's Available/Unavailable status) and `deleted`. The primary key is (`tenant_id`, `sku`), so each seller has their own catalogue. Product pictures are stored in the linked table **`product_images`** (`tenant_id`, `sku`, `mime`, `data`, `updated_at`).
+Table **`products`** in PostgreSQL (Supabase), defined in `src/store.mjs` Lines 23–28 and 109–110, with columns `tenant_id`, `sku`, `name`, `variant`, `price_minor`, `stock`, `keywords`, `available` (the seller's Available/Unavailable status) and `deleted`. The primary key is (`tenant_id`, `sku`), so each seller has their own catalogue. Product pictures are stored in the linked table **`product_images`** (`tenant_id`, `sku`, `mime`, `data`, `updated_at`).
 
 ### C. Backend Code for Each Operation
 
@@ -164,14 +168,15 @@ async upsertProduct(tenantId, input) {
   const p = validProduct(input);
   await db.run(`INSERT INTO products(tenant_id,sku,name,variant,price_minor,stock,keywords) VALUES(?,?,?,?,?,?,?)
     ON CONFLICT(tenant_id,sku) DO UPDATE SET name=excluded.name,variant=excluded.variant,
-    price_minor=excluded.price_minor,stock=excluded.stock,keywords=excluded.keywords`,
+    price_minor=excluded.price_minor,stock=excluded.stock,keywords=excluded.keywords,
+    available=CASE WHEN products.deleted THEN TRUE ELSE products.available END, deleted=FALSE`,
   [tenantId, p.sku, p.name, p.variant, p.price_minor, p.stock, JSON.stringify(p.keywords)]);
   await api.audit(tenantId, 'product_saved', p.sku);
   return p;
 }
 ```
 
-**2. READ (fetch data):** `GET /api/products` returns the seller's products.
+**2. READ (fetch data):** `GET /api/products` returns the seller's products (deleted ones are left out).
 
 ```javascript
 // src/server.mjs
@@ -179,12 +184,12 @@ if (req.method === 'GET') return send(res, 200, { products: await store.listProd
 
 // src/store.mjs
 async listProducts(tenantId) {
-  return (await db.all(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=?
+  return (await db.all(`SELECT ${PRODUCT_COLUMNS} FROM products p WHERE p.tenant_id=? AND NOT p.deleted
     ORDER BY p.sku LIMIT 200`, [tenantId])).map(product);
 }
 ```
 
-**3. UPDATE (edit data):** the same `POST /api/products` with an existing SKU runs the `ON CONFLICT ... DO UPDATE` branch above and changes name, variant, price, stock and keywords. `POST /api/products/:sku/availability` changes the product's status; an unavailable product cannot be ordered even with stock left.
+**3. UPDATE (edit data):** the same `POST /api/products` with an existing SKU runs the `ON CONFLICT ... DO UPDATE` branch above and changes name, variant, price, stock and keywords (saving a deleted SKU again brings it back). `POST /api/products/:sku/availability` changes the product's status; an unavailable product cannot be ordered even with stock left.
 
 ```javascript
 // src/server.mjs
@@ -198,6 +203,7 @@ async setProductAvailability(tenantId, sku, available) {
   if (typeof available !== 'boolean') throw new AppError(400, 'available must be true or false');
   const changed = await db.run('UPDATE products SET available=? WHERE tenant_id=? AND sku=? AND NOT deleted', [available, tenantId, sku]);
   if (!changed) throw new AppError(404, 'Product not found');
+  await api.audit(tenantId, available ? 'product_available' : 'product_unavailable', sku);
   return api.getProduct(tenantId, sku);
 }
 ```
@@ -216,6 +222,7 @@ async deleteProduct(tenantId, sku) {
     const used = await db.one('SELECT 1 AS used FROM orders WHERE tenant_id=? AND sku=? LIMIT 1', [tenantId, sku]);
     if (used) await db.run('UPDATE products SET deleted=TRUE, available=FALSE WHERE tenant_id=? AND sku=?', [tenantId, sku]);
     else await db.run('DELETE FROM products WHERE tenant_id=? AND sku=?', [tenantId, sku]);
+    await api.audit(tenantId, 'product_deleted', sku);
     return { deleted: sku };
   });
 }
@@ -231,8 +238,8 @@ async deleteProduct(tenantId, sku) {
 
 ### A. Route File Location
 
-- `src/server.mjs` (Lines 266–295): core API routes, matched on `url.pathname` and `req.method` with Node's built-in `http` server (no framework)
-- `web/portal.mjs` (Lines 282–292): the portal checks the signed-in seller's session and forwards allowed `/api/...` paths to the core API
+- `src/server.mjs` (Lines 383–396 for products): core API routes, matched on `url.pathname` and `req.method` with Node's built-in `http` server (no framework)
+- `web/portal.mjs` (Lines 479–490): the portal checks the signed-in seller's session and forwards allowed `/api/...` paths to the core API
 
 ### B. Route & Method Table
 
@@ -243,7 +250,16 @@ async deleteProduct(tenantId, sku) {
 | Update | `POST` (existing SKU) / `POST` | `/api/products` / `/api/products/:sku/availability` | `store.upsertProduct()` / `store.setProductAvailability()` |
 | Delete | `DELETE` | `/api/products/:sku` | `store.deleteProduct()` |
 
-Other seller routes: `GET`/`POST /api/bot/replies` (the seller's own wording for bot replies), `GET`/`POST /api/bot/rules` and `DELETE /api/bot/rules/:id` (keyword replies).
+Other routes in the project:
+
+| Feature | Routes |
+| --- | --- |
+| Bot replies and keyword replies | `GET`/`POST /api/bot/replies`, `GET`/`POST /api/bot/rules`, `DELETE /api/bot/rules/:id` |
+| Offers | `GET`/`POST /portal/offers`, `POST`/`DELETE /portal/offers/:id` |
+| AI settings and bot on/off | `GET`/`POST /portal/ai` |
+| Orders | `GET /api/orders`, `POST /api/orders/:id/confirm`, `POST /api/orders/:id/reject` |
+| Take over or resume one chat | `POST /api/conversations/:id/takeover`, `POST /api/conversations/:id/resume` |
+| Website contact form | `POST /public/inquiry`; the admin answers with `POST /admin/inquiries/:id/reply` |
 
 ### C. Sample Data Sent and Received
 

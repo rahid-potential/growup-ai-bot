@@ -516,6 +516,11 @@ test('CSV import is all-or-nothing and scoped to the seller', async (t) => {
   assert.equal(list.find(item => item.sku === 'TSHIRT-BLK-M').stock, 9);
   assert.equal((await f.api('/api/products', { token: f.secondSeller.token })).data.products.length, 1);
   assert.equal((await f.api('/api/products/import', { token: null, body: { csv: 'x' } })).status, 401);
+  // A Status column sets Available/Unavailable on import.
+  const statusImport = await f.api('/api/products/import', { body: { csv: 'Product,SKU,Variant,Price,Stock,Status\nHidden shirt,HIDE-1,M,200,3,Unavailable\n' } });
+  assert.equal(statusImport.status, 200, JSON.stringify(statusImport.data));
+  const hidden = (await f.api('/api/products')).data.products.find(p => p.sku === 'HIDE-1');
+  assert.equal(hidden.available, false);
 });
 
 test('order reference is shown in Bangla for Bangla conversations', async (t) => {
